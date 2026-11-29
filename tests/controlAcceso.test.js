@@ -54,6 +54,14 @@ const E = "empleado";
 
 const ID_FALSO = "123e4567-e89b-12d3-a456-426614174000";
 const CODIGO = "7790000000000";
+/**
+ * El indicador con el que se prueba la puerta del detalle de KPIs (HU-24).
+ *
+ * Es un valor del enum y no un id: la ruta es `/:indicador/detalle`, asi que
+ * un `ID_FALSO` daria 400 por el enum antes de llegar a la guarda, y lo que
+ * este test prueba es la puerta, no la validacion.
+ */
+const INDICADOR = "rotacion";
 
 /**
  * [metodo, ruta, roles que pasan la puerta]. Es el inventario de HU-32: si se
@@ -114,6 +122,11 @@ const MATRIZ = [
   // HU-22. Los KPIs son indicadores de gestion, como las recomendaciones de
   // HU-27: el empleado no los ve.
   ["GET", "/api/kpis", [P, G]],
+  // HU-24. El detalle de un KPI usa el mismo `kpi: read` que el panel: son los
+  // mismos numeros desagregados, de las mismas tablas y con el mismo filtro por
+  // comercio. Un permiso propio daria un rol que ve "bajoUmbral: 5" y no puede
+  // ver cuales son los 5.
+  ["GET", `/api/kpis/${INDICADOR}/detalle`, [P, G]],
   // HU-26. La matriz manda el cuerpo vacio: la pregunta se valida antes de
   // hablar con el modelo y corta en 400, asi que este test prueba la puerta
   // sin llamar nunca al LLM ni gastar el credito compartido del Gateway.
@@ -308,6 +321,8 @@ describe("Guardia: cada endpoint valida el rol", () => {
     const enLaMatriz = MATRIZ.map(([metodo, ruta]) =>
       `${metodo} ${ruta}`
         .replace(`/codigo/${CODIGO}`, "/codigo/:codigoBarras")
+        // El indicador del detalle de KPIs (HU-24): un valor del enum, no un id.
+        .replace(`/kpis/${INDICADOR}/`, "/kpis/:indicador/")
         .replace(ID_FALSO, ":id")
         // El segundo id de una ruta anidada (HU-20). Va despues: el primer
         // `replace` ya consumio el `:id` de la ruta.

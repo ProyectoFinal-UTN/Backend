@@ -77,12 +77,25 @@ import {
  *
  * El modelo no guarda precios ni costos (ni en `movimiento`, ni en `producto`,
  * ni en `producto_proveedor`), asi que el desglose es de VOLUMEN: unidades y
- * cantidad de operaciones. `total.montos` viaja explicitamente en `null`.
+ * cantidad de operaciones.
+ *
+ * El campo NO esta en los tres indicadores, y la asimetria es deliberada:
+ *
+ * - En `rotacion` y en `comprasPorProveedor`, `total.montos` viaja
+ *   explicitamente en `null`, para que el cliente no tenga que adivinar si
+ *   falta o si es cero.
+ *
+ * - En `stock` el campo NO VIAJA. No es un olvido: el bloque `stock` de
+ *   `GET /api/kpis` tampoco lo lleva, y el panel es la unica referencia que
+ *   este detalle tiene que espejar. Agregarle `montos: null` aca lo haria
+ *   divergir del panel, asi que si algun dia hay que agregarlo, se agrega en
+ *   los dos a la vez.
  *
  * La forma esta pensada para que agregar montos sea ADITIVO: cada fila de
  * `items` es un objeto y los totales viven en un objeto `total`, asi que el dia
  * que exista el costo de las compras solo hay que sumar una clave `montos` en
- * cada fila y poblar `total.montos`, sin tocar ningun campo de este contrato.
+ * cada fila y poblar `total.montos` donde corresponda, sin tocar ningun campo
+ * de este contrato.
  * ---------------------------------------------------------------------------
  */
 

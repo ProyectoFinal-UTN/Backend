@@ -303,8 +303,10 @@ router.get("/", requirePermission({ kpi: ["read"] }), controller.obtener);
  *
  *
  *       **Sin montos.** El modelo no guarda precios ni costos (la misma
- *       limitación que HU-21 y HU-22), así que el desglose es de volumen.
- *       `total.montos` viene en `null` a propósito.
+ *       limitación que HU-21 y HU-22), así que el desglose es de volumen. En
+ *       `rotacion` y en `comprasPorProveedor`, `total.montos` viene en `null`
+ *       a propósito, para no tener que adivinar si falta o si es cero. En
+ *       `stock` el campo no viaja, igual que en el bloque `stock` del panel.
  *     tags: [KPIs]
  *     parameters:
  *       - in: path
@@ -441,7 +443,7 @@ router.get("/", requirePermission({ kpi: ["read"] }), controller.obtener);
  *                       type: object
  *                       nullable: true
  *                       example: null
- *                       description: "Siempre null en rotacion y en comprasPorProveedor. El modelo no guarda precios ni costos."
+ *                       description: "Solo en rotacion y en comprasPorProveedor, y siempre null: el modelo no guarda precios ni costos. En stock el campo no viaja, igual que en el panel."
  *                 items:
  *                   type: array
  *                   description: >

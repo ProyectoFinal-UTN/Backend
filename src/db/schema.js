@@ -6,6 +6,7 @@ import {
   integer,
   pgEnum,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -333,6 +334,94 @@ export const tipoMovimiento = pgEnum("tipo_movimiento", [
 ]);
 
 /**
+ * Directorio de proveedores del comercio (HU-19).
+ *
+ * El "contacto" de la HU se guarda en tres columnas y no en una de texto libre:
+ * la persona (`contacto`), el `telefono` y el `correo`, igual que en `comercio`.
+ * Con un solo campo no se puede ni llamar ni escribir sin interpretar a mano
+ * lo que alguien tipeo.
+ *
+ * Baja logica (`activo`), como `producto`: los movimientos de compra apuntan
+ * aca (`movimiento.proveedor_id`) y el historial de compras por proveedor
+ * (HU-21) tiene que seguir mostrando a quien se le compro, aunque hoy ya no se
+ * le compre mas.
+ *
+ * Se relaciona con `producto` en N:M a traves de PRODUCTO_PROVEEDOR (HU-20).
+ */
+export const proveedor = pgTable(
+  "proveedor",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    comercioId: uuid("comercio_id")
+      .notNull()
+      .references(() => comercio.id, { onDelete: "cascade" }),
+    nombre: varchar("nombre", { length: 150 }).notNull(),
+    contacto: varchar("contacto", { length: 150 }),
+    telefono: varchar("telefono", { length: 40 }),
+    correo: varchar("correo", { length: 255 }),
+    rubro: varchar("rubro", { length: 100 }),
+    // Texto libre a proposito ("contado", "30 dias", "50% al pedir"): las
+    // condiciones las fija cada proveedor y no entran en una lista cerrada.
+    condicionesPago: varchar("condiciones_pago", { length: 255 }),
+    activo: boolean("activo").default(true).notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at")
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (table) => [
+    index("proveedor_comercioId_idx").on(table.comercioId),
+    // Un nombre por comercio, sin distinguir mayusculas ("Distribuidora Sur" y
+    // "distribuidora sur" son el mismo proveedor). Parcial, igual que el de
+    // codigo de barras de `producto`: un proveedor dado de baja no bloquea que
+    // se vuelva a cargar con el mismo nombre.
+    uniqueIndex("proveedor_comercio_nombre_uidx")
+      .on(table.comercioId, sql`lower(${table.nombre})`)
+      .where(sql`${table.activo} = true`),
+  ],
+);
+
+/**
+ * A quien se le puede comprar cada producto (HU-20). N:M: un producto puede
+ * tener varios proveedores y un proveedor vende varios productos.
+ *
+ * La clave es el par (producto, proveedor): asociar dos veces lo mismo no tiene
+ * significado, y con la PK compuesta la base lo impide sola en vez de depender
+ * de un SELECT previo con su ventana de carrera.
+ *
+ * `comercio_id` denormalizado, por lo mismo que en `stock`: para filtrar sin
+ * acordarse del join. Que producto y proveedor sean de ESE comercio lo valida
+ * el service antes de insertar; la base no puede chequearlo con una FK.
+ *
+ * `cascade` en las dos FK, a diferencia de `movimiento`: esto no es un libro,
+ * es un vinculo vigente. Igual hoy no se dispara nunca, porque producto y
+ * proveedor se borran logicamente; el vinculo con uno dado de baja queda en la
+ * tabla y las consultas lo filtran por `activo`.
+ */
+export const productoProveedor = pgTable(
+  "producto_proveedor",
+  {
+    comercioId: uuid("comercio_id")
+      .notNull()
+      .references(() => comercio.id, { onDelete: "cascade" }),
+    productoId: uuid("producto_id")
+      .notNull()
+      .references(() => producto.id, { onDelete: "cascade" }),
+    proveedorId: uuid("proveedor_id")
+      .notNull()
+      .references(() => proveedor.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.productoId, table.proveedorId] }),
+    // La PK ya sirve para "proveedores de un producto" (producto_id va
+    // primero). Este es para el otro sentido: "productos de un proveedor".
+    index("producto_proveedor_proveedorId_idx").on(table.proveedorId),
+  ],
+);
+
+/**
  * Libro de movimientos de stock (HU-13). Fuente de verdad del inventario.
  *
  * Es append-only: una fila nunca se edita ni se borra, y `cantidad` se guarda
@@ -377,8 +466,12 @@ export const movimiento = pgTable(
     // ademas romperia las filas que el libro ya tiene cargadas (el libro es
     // append-only: no se pueden completar hacia atras).
     motivo: varchar("motivo", { length: 255 }),
-    // FK pendiente cuando exista PROVEEDOR (HU-19)
-    proveedorId: uuid("proveedor_id"),
+    // A quien se le compro (HU-19). `restrict`: un proveedor con movimientos
+    // no se borra, se da de baja logica. Nullable: solo aplica a compras, y
+    // tampoco es obligatorio en ellas.
+    proveedorId: uuid("proveedor_id").references(() => proveedor.id, {
+      onDelete: "restrict",
+    }),
     // Liga las dos patas de una transferencia (HU-12): la fila con cantidad
     // negativa en la ubicacion de origen y la positiva en la de destino
     // comparten este id. Nullable: los movimientos que no son transferencias
@@ -400,6 +493,24 @@ export const movimiento = pgTable(
     index("movimiento_ubicacionId_idx").on(table.ubicacionId),
     // Para el filtro por rango de fechas del historial (HU-14).
     index("movimiento_fecha_idx").on(table.fecha),
+    // Para el historial de compras de un proveedor (HU-21): el filtro es
+    // siempre proveedor + rango de fecha, y el orden tambien es por fecha, asi
+    // que el compuesto sirve para los tres pasos de una sola pasada. Sin el, la
+    // query escanea el libro entero: `proveedor_id` no tenia ningun indice.
+    // Sin `DESC` en la definicion: Postgres recorre un btree para atras sin
+    // costo extra. De paso le da indice al chequeo del `restrict` de la FK.
+    index("movimiento_proveedor_fecha_idx").on(table.proveedorId, table.fecha),
+    // Para los KPIs del dashboard (HU-22): las ventas y las compras de un
+    // comercio en una ventana de dias. Las tres columnas son exactamente el
+    // filtro (`comercio_id = ? AND tipo = ? AND fecha >= ?`), asi que la
+    // lectura es un rango del indice y no un recorrido de todo el libro del
+    // comercio, que es en lo que termina combinar `movimiento_comercioId_idx`
+    // con `movimiento_fecha_idx` a medida que el libro crece (RNF2).
+    index("movimiento_comercio_tipo_fecha_idx").on(
+      table.comercioId,
+      table.tipo,
+      table.fecha,
+    ),
     // Para traer las dos patas de una transferencia sin escanear el libro
     // entero (HU-12).
     index("movimiento_transferenciaId_idx").on(table.transferenciaId),
@@ -474,6 +585,135 @@ export const transferencia = pgTable(
   ],
 );
 
+/**
+ * Dispositivos que reciben las notificaciones push de reposicion (HU-18).
+ *
+ * Una fila por navegador suscripto: es lo que devuelve `PushSubscription` en el
+ * Frontend (`endpoint` + las dos claves con las que se cifra el mensaje). Sin
+ * fila no hay push, asi que silenciar las notificaciones es borrarla; no hay
+ * una preferencia aparte en ningun otro lado.
+ *
+ * `endpoint` es unico y no `(usuario, endpoint)`: identifica al navegador, no
+ * a la persona. Si en un mismo celular se loguea otro usuario y se suscribe,
+ * la fila se reasigna a el; si fueran dos filas, el celular recibiria los
+ * avisos de los dos comercios.
+ *
+ * `cascade` hacia `comercio` y `user`, a diferencia de `movimiento`: esto no es
+ * historia, y una suscripcion de alguien que ya no existe solo serviria para
+ * mandarle avisos a un dispositivo que nadie va a leer.
+ */
+export const suscripcionPush = pgTable(
+  "suscripcion_push",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    comercioId: uuid("comercio_id")
+      .notNull()
+      .references(() => comercio.id, { onDelete: "cascade" }),
+    // text y no uuid: los ids de Better Auth son text (ver la tabla `user`).
+    usuarioId: text("usuario_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    // text y no varchar: las URLs de los servicios de push no tienen un largo
+    // maximo documentado, y cortarla la dejaria inservible.
+    endpoint: text("endpoint").notNull(),
+    p256dh: text("p256dh").notNull(),
+    auth: text("auth").notNull(),
+    userAgent: varchar("user_agent", { length: 255 }),
+    // `expirationTime` de la suscripcion, si el navegador lo informa. Casi
+    // siempre viene null: el vencimiento real se entera recien al enviar
+    // (404/410), y ahi la fila se borra.
+    expiraEn: timestamp("expira_en"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at")
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("suscripcion_push_endpoint_uidx").on(table.endpoint),
+    // Para "a quien le aviso" cuando un producto del comercio cruza el umbral.
+    index("suscripcion_push_comercioId_idx").on(table.comercioId),
+    index("suscripcion_push_usuarioId_idx").on(table.usuarioId),
+  ],
+);
+
+/**
+ * Estados de una alerta de reposicion (HU-17).
+ *
+ * Los dos del ciclo de vida que fija references/data-model.md: activa ->
+ * resuelta. No hay un tercero ("descartada" a mano): la alerta la abre y la
+ * cierra el stock, no una persona.
+ */
+export const estadoAlerta = pgEnum("estado_alerta", ["activa", "resuelta"]);
+
+/**
+ * Alertas de reposicion: productos que llegaron a su umbral minimo (HU-17).
+ *
+ * Una fila nace dentro de la MISMA transaccion que actualiza `stock` (ver
+ * `evaluarAlertaDeStock` en services/alertas.service.js, llamado desde
+ * `aplicarMovimiento`), y se marca `resuelta` en esa misma transaccion cuando
+ * un movimiento posterior deja el saldo por encima del umbral. El dashboard
+ * lee las activas; las resueltas quedan como historia.
+ *
+ * Es por PRODUCTO y no por `(producto, ubicacion)` como `stock`: el umbral es
+ * un campo de `producto` y la comparacion se hace contra el saldo total del
+ * comercio, el mismo criterio que ya usan `productosParaReponer` (E5) y el
+ * push de HU-18 —tener el umbral cubierto entre el deposito y el salon
+ * significa que no hay que comprar—. El desglose por ubicacion lo arma el
+ * listado leyendo `stock`, no se guarda aca.
+ *
+ * `stock_al_generar` y `umbral_al_generar` son una foto del momento, no el
+ * dato vigente: si despues cambia el umbral se puede ver con que valores nacio
+ * la alerta. El listado devuelve los dos, el de la foto y el vivo.
+ *
+ * `cascade` en las tres FK, a diferencia de `movimiento`: esto no es el libro.
+ * Una alerta de un producto borrado, o de un movimiento que ya no esta, no
+ * tiene nada que decir. En `movimiento_id` ademas evita que una alerta bloquee
+ * un borrado ajeno (un `restrict` ahi romperia los teardowns de otros tests).
+ */
+export const alerta = pgTable(
+  "alerta",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    comercioId: uuid("comercio_id")
+      .notNull()
+      .references(() => comercio.id, { onDelete: "cascade" }),
+    productoId: uuid("producto_id")
+      .notNull()
+      .references(() => producto.id, { onDelete: "cascade" }),
+    // Que movimiento la disparo, para poder reconstruir por que salto.
+    // Nullable: una alerta tambien puede nacer de configurar el umbral de un
+    // producto que ya estaba bajo de stock (HU-16), sin ningun movimiento.
+    movimientoId: uuid("movimiento_id").references(() => movimiento.id, {
+      onDelete: "cascade",
+    }),
+    estado: estadoAlerta("estado").default("activa").notNull(),
+    stockAlGenerar: integer("stock_al_generar").notNull(),
+    umbralAlGenerar: integer("umbral_al_generar").notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    resueltaEn: timestamp("resuelta_en"),
+  },
+  (table) => [
+    // EL anti-duplicado, y la razon por la que no hay un "select si ya existe"
+    // antes de insertar. Dos movimientos simultaneos del mismo producto no se
+    // bloquean entre si —el FOR UPDATE de `aplicarMovimiento` es sobre la fila
+    // de `stock`, no sobre esta tabla—, asi que los dos leerian "no hay alerta
+    // activa" y los dos insertarian. Esto lo impide Postgres al escribir.
+    //
+    // Parcial: la unicidad vale solo entre las activas. Sin el `where`, un
+    // producto no podria volver a alertar nunca despues de su primera alerta
+    // resuelta. `producto_id` solo alcanza: un producto es de un solo comercio.
+    uniqueIndex("alerta_producto_activa_uidx")
+      .on(table.productoId)
+      .where(sql`${table.estado} = 'activa'`),
+    // El WHERE del listado del dashboard: las activas de un comercio.
+    index("alerta_comercio_estado_idx").on(table.comercioId, table.estado),
+    index("alerta_productoId_idx").on(table.productoId),
+    // Le da indice al chequeo del cascade de la FK hacia `movimiento`.
+    index("alerta_movimientoId_idx").on(table.movimientoId),
+  ],
+);
+
 /* ---------------------------------------------------------------------------
  * Relaciones
  * ------------------------------------------------------------------------- */
@@ -528,8 +768,33 @@ export const comercioRelations = relations(comercio, ({ many, one }) => ({
   }),
   ubicaciones: many(ubicacion),
   productos: many(producto),
+  proveedores: many(proveedor),
   movimientos: many(movimiento),
+  alertas: many(alerta),
 }));
+
+export const proveedorRelations = relations(proveedor, ({ one, many }) => ({
+  comercio: one(comercio, {
+    fields: [proveedor.comercioId],
+    references: [comercio.id],
+  }),
+  movimientos: many(movimiento),
+  productos: many(productoProveedor),
+}));
+
+export const productoProveedorRelations = relations(
+  productoProveedor,
+  ({ one }) => ({
+    producto: one(producto, {
+      fields: [productoProveedor.productoId],
+      references: [producto.id],
+    }),
+    proveedor: one(proveedor, {
+      fields: [productoProveedor.proveedorId],
+      references: [proveedor.id],
+    }),
+  }),
+);
 
 export const ubicacionRelations = relations(ubicacion, ({ one, many }) => ({
   comercio: one(comercio, {
@@ -547,6 +812,8 @@ export const productoRelations = relations(producto, ({ one, many }) => ({
   }),
   stocks: many(stock),
   movimientos: many(movimiento),
+  proveedores: many(productoProveedor),
+  alertas: many(alerta),
 }));
 
 export const stockRelations = relations(stock, ({ one }) => ({
@@ -560,8 +827,8 @@ export const stockRelations = relations(stock, ({ one }) => ({
   }),
 }));
 
-// `proveedorId` y `transferenciaId` no figuran aca: sus tablas todavia no
-// existen (HU-19 y HU-12). Se agregan junto con la FK cuando se creen.
+// `transferenciaId` no tiene relacion declarada aca: HU-12 agrego la FK pero no
+// la relacion. `proveedor` si (HU-19).
 export const movimientoRelations = relations(movimiento, ({ one }) => ({
   comercio: one(comercio, {
     fields: [movimiento.comercioId],
@@ -578,6 +845,25 @@ export const movimientoRelations = relations(movimiento, ({ one }) => ({
   usuario: one(user, {
     fields: [movimiento.usuarioId],
     references: [user.id],
+  }),
+  proveedor: one(proveedor, {
+    fields: [movimiento.proveedorId],
+    references: [proveedor.id],
+  }),
+}));
+
+export const alertaRelations = relations(alerta, ({ one }) => ({
+  comercio: one(comercio, {
+    fields: [alerta.comercioId],
+    references: [comercio.id],
+  }),
+  producto: one(producto, {
+    fields: [alerta.productoId],
+    references: [producto.id],
+  }),
+  movimiento: one(movimiento, {
+    fields: [alerta.movimientoId],
+    references: [movimiento.id],
   }),
 }));
 

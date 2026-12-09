@@ -40,6 +40,11 @@ export const statements = {
   transferencia: ["create"],
   alerta: ["read", "update"],
   auditoria: ["read"],
+  // Reportes exportables en PDF (HU-25). Recurso propio y no
+  // `movimiento: ["read"]`: el empleado lee el historial para operar, pero
+  // sacar el libro del comercio en un archivo para archivarlo o compartirlo es
+  // una tarea de gestión, y la historia la escribe el gerente.
+  reporte: ["generar"],
   // Los datos de la propia persona (HU-31): descargarlos y darse de baja. Los
   // tienen los tres roles, pero pasan por la matriz igual que el resto para que
   // "todo endpoint valida el rol" (HU-32) no tenga excepciones que recordar.
@@ -54,6 +59,11 @@ export const statements = {
   // conviene reponer— es una lectura de gestión, y la historia la escribe el
   // propietario. Con una sola acción no se podía dar una cosa sin la otra.
   asistente: ["consultar", "recomendaciones"],
+  // El dashboard de KPIs (HU-22) tampoco tiene tabla propia: lee stock,
+  // movimientos y proveedores. Lleva su permiso por lo mismo que el asistente:
+  // para decidir quién ve los indicadores del negocio sin tocar quién opera
+  // cada pantalla.
+  kpi: ["read"],
 };
 
 export const ac = createAccessControl(statements);
@@ -82,8 +92,10 @@ export const propietario = ac.newRole({
   transferencia: ["create"],
   alerta: ["read", "update"],
   auditoria: ["read"],
+  reporte: ["generar"],
   cuenta: ["read", "delete"],
   asistente: ["consultar", "recomendaciones"],
+  kpi: ["read"],
 });
 
 /**
@@ -108,12 +120,18 @@ export const gerente = ac.newRole({
   transferencia: ["create"],
   alerta: ["read", "update"],
   auditoria: [],
+  // HU-25: "como gerente, quiero exportar reportes de movimientos en PDF".
+  reporte: ["generar"],
   cuenta: ["read", "delete"],
   // Las recomendaciones de HU-27 sí, aunque la historia diga "como
   // propietario": decidir qué reponer y qué no se está moviendo es operar el
   // negocio, que es justo lo que este rol hace. Lo que no tiene es la
   // auditoría ni la gestión de usuarios, que son administración.
   asistente: ["consultar", "recomendaciones"],
+  // Los KPIs de HU-22 también, por el mismo motivo que las recomendaciones:
+  // la historia la escribe el propietario, pero mirar la rotación y las
+  // compras por proveedor para decidir qué pedir es operar el negocio.
+  kpi: ["read"],
 });
 
 /**
@@ -135,11 +153,18 @@ export const empleado = ac.newRole({
   transferencia: ["create"],
   alerta: ["read"],
   auditoria: [],
+  // Ve el historial (HU-14) pero no exporta reportes (HU-25): es gestión.
+  reporte: [],
   cuenta: ["read", "delete"],
   // Puede preguntarle al asistente, pero no recibe las recomendaciones de
   // gestión de HU-27: son una lectura del negocio, no una herramienta para
   // atender el mostrador.
   asistente: ["consultar"],
+  // Sin KPIs (HU-22): son indicadores de gestión —rotación, compras por
+  // proveedor— para "tomar decisiones" sobre el negocio, igual que las
+  // recomendaciones de HU-27. Para atender el mostrador ya tiene el stock de
+  // cada producto y las alertas de reposición.
+  kpi: [],
 });
 
 export const roles = { propietario, gerente, empleado };

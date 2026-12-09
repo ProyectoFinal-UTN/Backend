@@ -9,14 +9,19 @@ import { auth } from "./lib/auth.js";
 import { auditarCambios } from "./middlewares/auditoria.middleware.js";
 import { bloquearOrganizacionDirecta } from "./middlewares/auth.middleware.js";
 import comerciosRoutes from "./routes/comercios.routes.js";
+import alertasRoutes from "./routes/alertas.routes.js";
 import asistenteRoutes from "./routes/asistente.routes.js";
 import auditoriaRoutes from "./routes/auditoria.routes.js";
 import configuracionRoutes from "./routes/configuracion.routes.js";
 import datosPersonalesRoutes from "./routes/datosPersonales.routes.js";
 import invitacionesRoutes from "./routes/invitaciones.routes.js";
+import kpisRoutes from "./routes/kpis.routes.js";
 import miembrosRoutes from "./routes/miembros.routes.js";
 import movimientosRoutes from "./routes/movimientos.routes.js";
 import productosRoutes from "./routes/productos.routes.js";
+import proveedoresRoutes from "./routes/proveedores.routes.js";
+import pushRoutes from "./routes/push.routes.js";
+import reportesRoutes from "./routes/reportes.routes.js";
 import transferenciasRoutes from "./routes/transferencias.routes.js";
 import ubicacionesRoutes from "./routes/ubicaciones.routes.js";
 
@@ -55,7 +60,17 @@ app.use(
 
 // `credentials: true` es obligatorio: la sesion de Better Auth viaja en cookie,
 // y sin esto el navegador no la manda desde el Frontend.
-app.use(cors({ origin: origenesPermitidos, credentials: true }));
+//
+// `exposedHeaders`: el Frontend vive en otro origen, y el navegador solo le
+// deja leer por JS un punado de headers "simples". Sin esto, la descarga de un
+// reporte PDF (HU-25) no puede leer el nombre del archivo.
+app.use(
+  cors({
+    origin: origenesPermitidos,
+    credentials: true,
+    exposedHeaders: ["Content-Disposition"],
+  }),
+);
 
 /**
  * @openapi
@@ -308,9 +323,14 @@ app.use("/api/auditoria", auditoriaRoutes);
 app.use("/api/ubicaciones", ubicacionesRoutes);
 app.use("/api/configuracion", configuracionRoutes);
 app.use("/api/productos", productosRoutes);
+app.use("/api/proveedores", proveedoresRoutes);
 app.use("/api/movimientos", movimientosRoutes);
 app.use("/api/transferencias", transferenciasRoutes);
+app.use("/api/alertas", alertasRoutes);
+app.use("/api/kpis", kpisRoutes);
 app.use("/api/asistente", asistenteRoutes);
+app.use("/api/push", pushRoutes);
+app.use("/api/reportes", reportesRoutes);
 
 // Manejador de errores: cierra la cadena para que un throw en un service no
 // deje la request colgada. Va siempre ultimo.

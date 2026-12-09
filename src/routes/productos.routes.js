@@ -1,5 +1,6 @@
 import { Router } from "express";
 import * as controller from "../controllers/productos.controller.js";
+import * as vinculos from "../controllers/productoProveedor.controller.js";
 import {
   requireAuth,
   requirePermission,
@@ -104,6 +105,102 @@ router.get(
   "/:id",
   requirePermission({ producto: ["read"] }),
   controller.obtener,
+);
+
+/**
+ * @openapi
+ * /api/productos/{id}/proveedores:
+ *   get:
+ *     summary: Proveedores asociados a un producto (HU-20)
+ *     description: Solo los activos, ordenados por nombre.
+ *     tags: [Productos, Proveedores]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: Los proveedores del producto (puede ser una lista vacía)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: array
+ *               items: { $ref: "#/components/schemas/Proveedor" }
+ *       404:
+ *         description: El producto no existe en este comercio
+ *   post:
+ *     summary: Asocia un proveedor al producto (HU-20)
+ *     description: >
+ *       El producto y el proveedor tienen que ser activos y del comercio de la
+ *       sesión. Un producto puede tener varios proveedores.
+ *     tags: [Productos, Proveedores]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [proveedorId]
+ *             properties:
+ *               proveedorId: { type: string, format: uuid }
+ *     responses:
+ *       201:
+ *         description: Asociado
+ *       400:
+ *         description: Falta el proveedor
+ *       403:
+ *         description: El rol no puede modificar proveedores
+ *       404:
+ *         description: El producto o el proveedor no existen en este comercio
+ *       409:
+ *         description: Ese proveedor ya estaba asociado al producto
+ */
+router.get(
+  "/:id/proveedores",
+  requirePermission({ proveedor: ["read"] }),
+  vinculos.listarProveedoresDeProducto,
+);
+
+router.post(
+  "/:id/proveedores",
+  requirePermission({ proveedor: ["update"] }),
+  vinculos.asociar,
+);
+
+/**
+ * @openapi
+ * /api/productos/{id}/proveedores/{proveedorId}:
+ *   delete:
+ *     summary: Quita la asociación entre el producto y el proveedor (HU-20)
+ *     description: >
+ *       Es idempotente: si no estaban asociados, o alguno es de otro comercio,
+ *       devuelve 204 igual.
+ *     tags: [Productos, Proveedores]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - in: path
+ *         name: proveedorId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       204:
+ *         description: Ya no están asociados
+ *       403:
+ *         description: El rol no puede modificar proveedores
+ */
+router.delete(
+  "/:id/proveedores/:proveedorId",
+  requirePermission({ proveedor: ["update"] }),
+  vinculos.desasociar,
 );
 
 /**
@@ -309,6 +406,98 @@ router.put(
   "/:id",
   requirePermission({ producto: ["update"] }),
   controller.actualizar,
+);
+
+/**
+ * @openapi
+ * components:
+ *   schemas:
+ *     UmbralProducto:
+ *       type: object
+ *       properties:
+ *         productoId: { type: string, format: uuid }
+ *         umbralMinimo:
+ *           type: integer
+ *           minimum: 0
+ *           example: 10
+ *           description: >
+ *             Cantidad a partir de la cual el producto se considera para
+ *             reponer. 0 significa que no tiene umbral configurado.
+ *
+ * /api/productos/{id}/umbral:
+ *   get:
+ *     summary: Lee el umbral mínimo de reposición de un producto (HU-16)
+ *     tags: [Productos]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: El umbral del producto
+ *         content:
+ *           application/json:
+ *             schema: { $ref: "#/components/schemas/UmbralProducto" }
+ *       401:
+ *         description: No hay sesión activa
+ *       404:
+ *         description: >
+ *           El producto no existe, fue eliminado o es de otro comercio (no se
+ *           distingue a propósito, para no revelar productos ajenos)
+ *   put:
+ *     summary: Configura el umbral mínimo de reposición de un producto (HU-16)
+ *     description: >
+ *       Solo modifica el umbral. Cualquier otro campo del body se ignora: para
+ *       editar el resto del producto está `PUT /api/productos/{id}`.
+ *     tags: [Productos]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [umbralMinimo]
+ *             properties:
+ *               umbralMinimo:
+ *                 type: integer
+ *                 minimum: 0
+ *                 maximum: 2147483647
+ *                 example: 10
+ *     responses:
+ *       200:
+ *         description: Umbral actualizado
+ *         content:
+ *           application/json:
+ *             schema: { $ref: "#/components/schemas/UmbralProducto" }
+ *       400:
+ *         description: >
+ *           Falta `umbralMinimo`, o no es un número entero entre 0 y
+ *           2147483647 (negativo, decimal, texto o null)
+ *       401:
+ *         description: No hay sesión activa
+ *       403:
+ *         description: El rol no puede modificar productos
+ *       404:
+ *         description: >
+ *           El producto no existe, fue eliminado o es de otro comercio (no se
+ *           distingue a propósito, para no revelar productos ajenos)
+ */
+router.get(
+  "/:id/umbral",
+  requirePermission({ producto: ["read"] }),
+  controller.obtenerUmbral,
+);
+
+router.put(
+  "/:id/umbral",
+  requirePermission({ producto: ["update"] }),
+  controller.actualizarUmbral,
 );
 
 /**

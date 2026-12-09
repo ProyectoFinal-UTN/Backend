@@ -397,8 +397,14 @@ const DIA_LOCAL = sql.raw(
   `to_char((m.fecha at time zone 'UTC') at time zone '${ZONA_HORARIA}', 'YYYY-MM-DD')`,
 );
 
-/** Un `timestamp` UTC como ISO con `Z`, que es lo que entrega el resto de la API. */
-const ISO_UTC = (columna) =>
+/**
+ * Un `timestamp` UTC como ISO con `Z`, que es lo que entrega el resto de la API.
+ *
+ * Exportado para el drill-down de HU-24, que formatea la misma `ultimaCompra`:
+ * con dos `to_char` sueltos el formato se despegaria con el tiempo y el
+ * Frontend terminaria necesitando dos parsers para el mismo campo.
+ */
+export const ISO_UTC = (columna) =>
   sql.raw(`to_char(${columna}, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`);
 
 /**

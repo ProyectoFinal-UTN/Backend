@@ -511,8 +511,12 @@ export function leerInstante(valor, nombre) {
  * un id de otro comercio no revela nada —el filtro por `comercio_id` hace que
  * simplemente no aparezcan filas—, asi que lo unico que se rechaza es lo que
  * no es un UUID, que de otro modo haria fallar la query con 22P02.
+ *
+ * Exportado como `leerInstante` y `leerEnteroPositivo`, y por lo mismo: el
+ * detalle de KPIs de HU-24 lee su `ubicacionId` con esta regla y este mensaje,
+ * en vez de con una copia que se vaya separando con el tiempo.
  */
-function leerUuidOpcional(valor, nombre) {
+export function leerUuidOpcional(valor, nombre) {
   if (valor === undefined || valor === null || valor === "") {
     return undefined;
   }

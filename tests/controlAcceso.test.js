@@ -13,15 +13,20 @@ import {
 } from "../src/db/schema.js";
 import { permisosDe } from "../src/lib/permissions.js";
 import { SIN_PERMISO } from "../src/middlewares/auth.middleware.js";
+import alertasRoutes from "../src/routes/alertas.routes.js";
 import asistenteRoutes from "../src/routes/asistente.routes.js";
 import auditoriaRoutes from "../src/routes/auditoria.routes.js";
 import comerciosRoutes from "../src/routes/comercios.routes.js";
 import configuracionRoutes from "../src/routes/configuracion.routes.js";
 import datosPersonalesRoutes from "../src/routes/datosPersonales.routes.js";
 import invitacionesRoutes from "../src/routes/invitaciones.routes.js";
+import kpisRoutes from "../src/routes/kpis.routes.js";
 import miembrosRoutes from "../src/routes/miembros.routes.js";
 import movimientosRoutes from "../src/routes/movimientos.routes.js";
 import productosRoutes from "../src/routes/productos.routes.js";
+import proveedoresRoutes from "../src/routes/proveedores.routes.js";
+import pushRoutes from "../src/routes/push.routes.js";
+import reportesRoutes from "../src/routes/reportes.routes.js";
 import transferenciasRoutes from "../src/routes/transferencias.routes.js";
 import ubicacionesRoutes from "../src/routes/ubicaciones.routes.js";
 
@@ -49,6 +54,14 @@ const E = "empleado";
 
 const ID_FALSO = "123e4567-e89b-12d3-a456-426614174000";
 const CODIGO = "7790000000000";
+/**
+ * El indicador con el que se prueba la puerta del detalle de KPIs (HU-24).
+ *
+ * Es un valor del enum y no un id: la ruta es `/:indicador/detalle`, asi que
+ * un `ID_FALSO` daria 400 por el enum antes de llegar a la guarda, y lo que
+ * este test prueba es la puerta, no la validacion.
+ */
+const INDICADOR = "rotacion";
 
 /**
  * [metodo, ruta, roles que pasan la puerta]. Es el inventario de HU-32: si se
@@ -77,9 +90,43 @@ const MATRIZ = [
   ["POST", "/api/productos/importar", [P, G]],
   ["PUT", `/api/productos/${ID_FALSO}`, [P, G]],
   ["DELETE", `/api/productos/${ID_FALSO}`, [P, G]],
+  // HU-16. Configurar el umbral es editar el producto: el empleado lo ve, pero
+  // no lo cambia.
+  ["GET", `/api/productos/${ID_FALSO}/umbral`, [P, G, E]],
+  ["PUT", `/api/productos/${ID_FALSO}/umbral`, [P, G]],
+  // HU-19. El empleado consulta el directorio (para saber a quien llamar) pero
+  // no lo administra.
+  ["GET", "/api/proveedores", [P, G, E]],
+  ["GET", `/api/proveedores/${ID_FALSO}`, [P, G, E]],
+  ["POST", "/api/proveedores", [P, G]],
+  ["PUT", `/api/proveedores/${ID_FALSO}`, [P, G]],
+  ["DELETE", `/api/proveedores/${ID_FALSO}`, [P, G]],
+  // HU-20. Asociar y quitar es modificar el directorio (`proveedor:update`);
+  // consultar a quien comprarle algo lo pueden los tres.
+  ["GET", `/api/productos/${ID_FALSO}/proveedores`, [P, G, E]],
+  ["POST", `/api/productos/${ID_FALSO}/proveedores`, [P, G]],
+  ["DELETE", `/api/productos/${ID_FALSO}/proveedores/${ID_FALSO}`, [P, G]],
+  ["GET", `/api/proveedores/${ID_FALSO}/productos`, [P, G, E]],
+  // HU-21. El historial de compras de un proveedor pide `movimiento:read`, que
+  // es el dato que devuelve: los tres roles ya pueden leer el libro, y el
+  // empleado llega a las mismas filas con
+  // `GET /api/movimientos?tipo=compra&proveedorId=...` (HU-14).
+  ["GET", `/api/proveedores/${ID_FALSO}/historial-compras`, [P, G, E]],
   ["GET", "/api/movimientos", [P, G, E]],
   ["POST", "/api/movimientos", [P, G, E]],
   ["POST", "/api/transferencias", [P, G, E]],
+  // HU-17. El panel de alertas lo ven los tres roles: es `alerta: read`, el
+  // mismo permiso con el que HU-18 decide a quien le manda el push. El
+  // empleado es quien atiende el mostrador y ve el faltante.
+  ["GET", "/api/alertas", [P, G, E]],
+  // HU-22. Los KPIs son indicadores de gestion, como las recomendaciones de
+  // HU-27: el empleado no los ve.
+  ["GET", "/api/kpis", [P, G]],
+  // HU-24. El detalle de un KPI usa el mismo `kpi: read` que el panel: son los
+  // mismos numeros desagregados, de las mismas tablas y con el mismo filtro por
+  // comercio. Un permiso propio daria un rol que ve "bajoUmbral: 5" y no puede
+  // ver cuales son los 5.
+  ["GET", `/api/kpis/${INDICADOR}/detalle`, [P, G]],
   // HU-26. La matriz manda el cuerpo vacio: la pregunta se valida antes de
   // hablar con el modelo y corta en 400, asi que este test prueba la puerta
   // sin llamar nunca al LLM ni gastar el credito compartido del Gateway.
@@ -94,6 +141,16 @@ const MATRIZ = [
   // deja la key en vacio para toda la suite. Sin ese candado, esta fila le
   // gasta credito compartido a cada `npm test`.
   ["GET", "/api/asistente/recomendaciones", [P, G]],
+  // HU-18. El push es otra forma de ver las alertas (`alerta:read`), que hoy
+  // tienen los tres roles. La clave publica puede dar 503 si el entorno no
+  // tiene claves VAPID: igual pasa la puerta.
+  ["GET", "/api/push/clave-publica", [P, G, E]],
+  ["POST", "/api/push/suscripciones", [P, G, E]],
+  ["DELETE", "/api/push/suscripciones", [P, G, E]],
+  // HU-25. Exportar el libro en PDF es gestión (`reporte: generar`): el
+  // empleado lee el historial para operar, pero no saca reportes. Sin query,
+  // el rol autorizado corta en 400 antes de leer la base.
+  ["GET", "/api/reportes/movimientos", [P, G]],
   ["GET", "/api/mis-datos", [P, G, E]],
 ];
 
@@ -122,9 +179,14 @@ const MONTAJES = new Map([
   [ubicacionesRoutes, "/api/ubicaciones"],
   [configuracionRoutes, "/api/configuracion"],
   [productosRoutes, "/api/productos"],
+  [proveedoresRoutes, "/api/proveedores"],
   [movimientosRoutes, "/api/movimientos"],
   [transferenciasRoutes, "/api/transferencias"],
+  [alertasRoutes, "/api/alertas"],
+  [kpisRoutes, "/api/kpis"],
   [asistenteRoutes, "/api/asistente"],
+  [pushRoutes, "/api/push"],
+  [reportesRoutes, "/api/reportes"],
 ]);
 
 /**
@@ -259,7 +321,12 @@ describe("Guardia: cada endpoint valida el rol", () => {
     const enLaMatriz = MATRIZ.map(([metodo, ruta]) =>
       `${metodo} ${ruta}`
         .replace(`/codigo/${CODIGO}`, "/codigo/:codigoBarras")
-        .replace(ID_FALSO, ":id"),
+        // El indicador del detalle de KPIs (HU-24): un valor del enum, no un id.
+        .replace(`/kpis/${INDICADOR}/`, "/kpis/:indicador/")
+        .replace(ID_FALSO, ":id")
+        // El segundo id de una ruta anidada (HU-20). Va despues: el primer
+        // `replace` ya consumio el `:id` de la ruta.
+        .replace(`/proveedores/${ID_FALSO}`, "/proveedores/:proveedorId"),
     ).sort();
 
     expect(enLaMatriz).toEqual(conPermiso);

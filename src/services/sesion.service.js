@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { comercio, member } from "../db/schema.js";
 import { crearComercioParaPropietario } from "./comercios.service.js";
+import { puedeTenerComercioPropio } from "./habilitacion.service.js";
 
 /**
  * Resuelve el contexto de tenant de un usuario logueado.
@@ -68,6 +69,14 @@ export async function obtenerContextoDeComercio({
     .limit(1);
 
   if (membresias.length > 0) {
+    return null;
+  }
+
+  // Tampoco si no puede tener un comercio propio (T-27). Sin este control, la
+  // reparación le daría un comercio a cualquiera que se quede sin membresía,
+  // por ejemplo un empleado al que el propietario sacó del equipo: con el
+  // registro cerrado, sería la manera de conseguir uno sin estar habilitado.
+  if (!puedeTenerComercioPropio(email)) {
     return null;
   }
 

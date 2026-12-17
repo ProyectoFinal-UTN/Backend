@@ -2,10 +2,15 @@ import { tool } from "ai";
 import { z } from "zod";
 import { ErrorDeNegocio } from "../lib/errores.js";
 import { consultarModelo, hayProveedorConfigurado } from "../lib/llm.js";
+import { puede } from "../lib/permissions.js";
 import {
   TIPOS_DE_MOVIMIENTO,
+  comprasAProveedor,
+  datosDeProveedor,
+  indicadoresDelNegocio,
   movimientosRecientes,
   productosParaReponer,
+  proveedoresDeProducto,
   resumenDeActividad,
   stockDeProducto,
 } from "./asistente.consultas.service.js";
@@ -52,7 +57,23 @@ ${REGLAS_DE_TONO}
 - No hables de "herramientas", "consultas", "base de datos" ni "sistema": la persona quiere saber de su negocio.
 - Las cantidades van con su unidad de medida cuando la tengas.
 
-Todavia no tenes acceso a proveedores ni a precios: si te preguntan por eso, decí que por ahora no lo podes consultar.`;
+Todavia no hay precios, costos ni montos cargados en el sistema: si te preguntan cuanto cuesta algo, cuanto se gasto o cuanto se facturo, decí que por ahora no lo podes consultar. Las compras y las ventas se cuentan en unidades.`;
+
+/**
+ * Lo que se agrega a las instrucciones cuando quien pregunta no puede ver los
+ * indicadores (HU-33). Sin esto, el modelo no tiene la herramienta pero no sabe
+ * por que, y contesta "eso todavia no lo puedo consultar", que suena a que la
+ * funcion no existe en vez de a que es de otro rol.
+ */
+const SIN_INDICADORES = `
+Los indicadores del negocio (lo mas vendido, lo que no se vende, las compras por proveedor de un periodo) solo los ven el propietario y el gerente. Si te preguntan por eso, explicá con amabilidad que con su usuario no tiene acceso a esa informacion y que la puede consultar el propietario o el gerente del comercio.`;
+
+/** Las instrucciones para un rol: las de siempre, mas lo que ese rol no ve. */
+export function instruccionesPara(rol) {
+  return puede(rol, { kpi: ["read"] })
+    ? INSTRUCCIONES
+    : `${INSTRUCCIONES}\n${SIN_INDICADORES}`;
+}
 
 /**
  * Las consultas expuestas como herramientas del modelo.
@@ -62,8 +83,31 @@ Todavia no tenes acceso a proveedores ni a precios: si te preguntan por eso, dec
  * multi-tenant no dependa del modelo: el `comercioId` no es un argumento que el
  * LLM pueda elegir ni ver, lo pone el closure. Aunque el usuario escriba el id
  * de otro comercio en la pregunta, no hay por donde entre.
+ *
+ * Con el rol pasa lo mismo (HU-33): cada herramienta se ofrece solo si el rol
+ * de la sesion tiene en la matriz de permisos lo que pide la pantalla
+ * equivalente. Lo que el rol no puede ver no esta en la lista, asi que no hay
+ * pregunta ni instruccion inyectada que haga que el modelo lo consulte. Un rol
+ * desconocido no puede nada (`puede`) y se queda sin las herramientas de
+ * gestion.
  */
-function armarHerramientas(comercioId) {
+export function armarHerramientas(comercioId, rol) {
+  return {
+    ...herramientasDeStock(comercioId),
+    ...(puede(rol, { proveedor: ["read"] })
+      ? herramientasDeProveedores(comercioId)
+      : {}),
+    ...(puede(rol, { proveedor: ["read"], movimiento: ["read"] })
+      ? herramientasDeCompras(comercioId)
+      : {}),
+    ...(puede(rol, { kpi: ["read"] })
+      ? herramientasDeIndicadores(comercioId)
+      : {}),
+  };
+}
+
+/** Las de HU-26: las tiene todo el que puede consultar al asistente. */
+function herramientasDeStock(comercioId) {
   return {
     productosParaReponer: tool({
       description:
@@ -132,6 +176,88 @@ function armarHerramientas(comercioId) {
   };
 }
 
+/** Proveedores (HU-19, HU-20): `proveedor:read`, como la pantalla. */
+function herramientasDeProveedores(comercioId) {
+  return {
+    datosDeProveedor: tool({
+      description:
+        "Datos de contacto (persona, telefono, correo, condiciones de pago) y productos de los proveedores que coinciden con un nombre, una persona de contacto o un rubro. Sin busqueda lista los proveedores del comercio. Usala para '¿cual es el telefono de X?', '¿quienes son mis proveedores?', '¿que me trae X?'.",
+      inputSchema: z.object({
+        busqueda: z
+          .string()
+          .optional()
+          .describe(
+            "Parte del nombre del proveedor, de su persona de contacto o de su rubro. Vacio para listarlos a todos.",
+          ),
+      }),
+      execute: ({ busqueda }) => datosDeProveedor(comercioId, { busqueda }),
+    }),
+
+    proveedoresDeProducto: tool({
+      description:
+        "A que proveedores se le compra un producto, con el contacto de cada uno. Usala para '¿a quien le compro X?', '¿quien me vende X?', '¿a quien le pido X?'.",
+      inputSchema: z.object({
+        busqueda: z
+          .string()
+          .min(1)
+          .describe(
+            "Parte del nombre del producto, o su codigo de barras completo.",
+          ),
+      }),
+      execute: ({ busqueda }) =>
+        proveedoresDeProducto(comercioId, { busqueda }),
+    }),
+  };
+}
+
+/**
+ * Compras a un proveedor (HU-21): `proveedor:read` y `movimiento:read`, que es
+ * lo que pide el historial de compras en la API.
+ */
+function herramientasDeCompras(comercioId) {
+  return {
+    comprasAProveedor: tool({
+      description:
+        "Que productos y cuantas unidades se le compraron a un proveedor en los ultimos dias. Usala para '¿que le compre a X este mes?', '¿cuanto le compre a X?'. No tiene montos.",
+      inputSchema: z.object({
+        busqueda: z
+          .string()
+          .min(1)
+          .describe("Parte del nombre del proveedor."),
+        dias: z
+          .number()
+          .int()
+          .min(1)
+          .max(90)
+          .optional()
+          .describe("Cuantos dias hacia atras mirar. Por defecto 30."),
+      }),
+      execute: ({ busqueda, dias }) =>
+        comprasAProveedor(comercioId, { busqueda, dias }),
+    }),
+  };
+}
+
+/** Indicadores (HU-22 a HU-24): `kpi:read`, como el dashboard. */
+function herramientasDeIndicadores(comercioId) {
+  return {
+    indicadoresDelNegocio: tool({
+      description:
+        "Indicadores del negocio en los ultimos dias: productos mas vendidos (con dias de cobertura del stock), productos con stock que no se vendieron, total de ventas y compras por proveedor. Usala para '¿que es lo que mas vendo?', '¿que no se esta vendiendo?', '¿a quien le compre mas este mes?', '¿como vienen mis indicadores?'.",
+      inputSchema: z.object({
+        dias: z
+          .number()
+          .int()
+          .min(1)
+          .max(90)
+          .optional()
+          .describe("Ventana en dias. Por defecto 30."),
+      }),
+      execute: ({ dias }) => indicadoresDelNegocio(comercioId, { dias }),
+    }),
+  };
+}
+
 /**
  * Valida la pregunta antes de gastar un pedido al proveedor.
  *
@@ -160,6 +286,10 @@ export function validarPregunta(datosCrudos = {}) {
 /**
  * Responde una pregunta en lenguaje natural sobre los datos del comercio.
  *
+ * `rol` es el de la sesion (lo pone `requireAuth`) y decide que herramientas
+ * se le ofrecen al modelo y que contesta el modo limitado (HU-33). Sin rol
+ * (o con uno desconocido) quedan solo las consultas de stock de HU-26.
+ *
  * El camino feliz es el modelo con herramientas. Se cae al modo limitado en
  * tres casos, y los tres son esperables en produccion: que no haya key
  * configurada, que el proveedor tarde mas que el timeout, o que devuelva un
@@ -171,18 +301,18 @@ export function validarPregunta(datosCrudos = {}) {
  * y nunca redacto. Sin este chequeo la pantalla mostraria un globo en blanco,
  * que se lee como un bug y no como un modo degradado.
  */
-export async function responder(comercioId, datosCrudos = {}) {
+export async function responder(comercioId, datosCrudos = {}, { rol } = {}) {
   const pregunta = validarPregunta(datosCrudos);
 
   if (!hayProveedorConfigurado()) {
-    return await responderEnModoLimitado(comercioId, pregunta);
+    return await responderEnModoLimitado(comercioId, pregunta, rol);
   }
 
   try {
     const { texto, herramientasUsadas, uso } = await consultarModelo({
-      instrucciones: INSTRUCCIONES,
+      instrucciones: instruccionesPara(rol),
       pregunta,
-      herramientas: armarHerramientas(comercioId),
+      herramientas: armarHerramientas(comercioId, rol),
     });
 
     // Una linea por consulta con lo que costo. El credito del Gateway es uno
@@ -194,7 +324,7 @@ export async function responder(comercioId, datosCrudos = {}) {
     );
 
     if (!texto || texto.trim() === "") {
-      return await responderEnModoLimitado(comercioId, pregunta);
+      return await responderEnModoLimitado(comercioId, pregunta, rol);
     }
 
     return { respuesta: texto.trim(), modo: "ia", herramientasUsadas };
@@ -204,7 +334,7 @@ export async function responder(comercioId, datosCrudos = {}) {
     // que uno sin configurar y no hay con que diagnosticarlo.
     console.error("[asistente] el proveedor de LLM fallo:", error);
 
-    return await responderEnModoLimitado(comercioId, pregunta);
+    return await responderEnModoLimitado(comercioId, pregunta, rol);
   }
 }
 
@@ -214,8 +344,8 @@ export async function responder(comercioId, datosCrudos = {}) {
  * Existe como funcion aparte para que los tres caminos de arriba no repitan la
  * forma de la respuesta, y para que quede un solo lugar que hable con HU-28.
  */
-async function responderEnModoLimitado(comercioId, pregunta) {
-  const respuesta = await responderPorReglas(comercioId, pregunta);
+async function responderEnModoLimitado(comercioId, pregunta, rol) {
+  const respuesta = await responderPorReglas(comercioId, pregunta, { rol });
 
   return { respuesta, modo: "limitado", herramientasUsadas: [] };
 }

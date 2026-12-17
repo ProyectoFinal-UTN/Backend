@@ -24,6 +24,10 @@ const productosParaReponer = jest.fn(async () => []);
 const stockDeProducto = jest.fn(async () => []);
 const movimientosRecientes = jest.fn(async () => ({ movimientos: [] }));
 const resumenDeActividad = jest.fn(async () => ({ porTipo: [] }));
+const datosDeProveedor = jest.fn(async () => []);
+const proveedoresDeProducto = jest.fn(async () => []);
+const comprasAProveedor = jest.fn(async () => ({ proveedores: [] }));
+const indicadoresDelNegocio = jest.fn(async () => ({}));
 
 jest.unstable_mockModule("../src/lib/llm.js", () => ({
   consultarModelo,
@@ -37,9 +41,13 @@ jest.unstable_mockModule("../src/services/asistente.consultas.service.js", () =>
   stockDeProducto,
   movimientosRecientes,
   resumenDeActividad,
+  datosDeProveedor,
+  proveedoresDeProducto,
+  comprasAProveedor,
+  indicadoresDelNegocio,
 }));
 
-const { responder, validarPregunta } = await import(
+const { armarHerramientas, instruccionesPara, responder, validarPregunta } = await import(
   "../src/services/asistente.service.js"
 );
 
@@ -137,7 +145,12 @@ describe("responder — camino con el modelo", () => {
 
 describe("responder — multi-tenant", () => {
   test("ninguna herramienta recibe el comercio como argumento del modelo", async () => {
-    await responder(COMERCIO_ID, { pregunta: "¿qué repongo?" });
+    // Con el propietario, que es el que recibe todas las herramientas.
+    await responder(
+      COMERCIO_ID,
+      { pregunta: "¿qué repongo?" },
+      { rol: "propietario" },
+    );
 
     const { herramientas } = consultarModelo.mock.calls[0][0];
 
@@ -170,6 +183,107 @@ describe("responder — multi-tenant", () => {
       OTRO_COMERCIO_ID,
       expect.anything(),
     );
+  });
+
+  test("las herramientas de HU-33 también corren contra el comercio de la sesión", async () => {
+    const herramientas = armarHerramientas(COMERCIO_ID, "propietario");
+
+    await herramientas.datosDeProveedor.execute({ busqueda: "sur" });
+    await herramientas.proveedoresDeProducto.execute({ busqueda: "yerba" });
+    await herramientas.comprasAProveedor.execute({ busqueda: "sur", dias: 30 });
+    await herramientas.indicadoresDelNegocio.execute({ dias: 7 });
+
+    expect(datosDeProveedor).toHaveBeenCalledWith(COMERCIO_ID, {
+      busqueda: "sur",
+    });
+    expect(proveedoresDeProducto).toHaveBeenCalledWith(COMERCIO_ID, {
+      busqueda: "yerba",
+    });
+    expect(comprasAProveedor).toHaveBeenCalledWith(COMERCIO_ID, {
+      busqueda: "sur",
+      dias: 30,
+    });
+    expect(indicadoresDelNegocio).toHaveBeenCalledWith(COMERCIO_ID, {
+      dias: 7,
+    });
+  });
+});
+
+describe("responder — herramientas según el rol (HU-33)", () => {
+  const DE_STOCK = [
+    "productosParaReponer",
+    "stockDeProducto",
+    "movimientosRecientes",
+    "resumenDeActividad",
+  ];
+  const DE_PROVEEDORES = [
+    "datosDeProveedor",
+    "proveedoresDeProducto",
+    "comprasAProveedor",
+  ];
+
+  test.each(["propietario", "gerente"])(
+    "%s recibe proveedores, compras e indicadores",
+    (rol) => {
+      expect(Object.keys(armarHerramientas(COMERCIO_ID, rol)).sort()).toEqual(
+        [...DE_STOCK, ...DE_PROVEEDORES, "indicadoresDelNegocio"].sort(),
+      );
+    },
+  );
+
+  test("el empleado recibe proveedores y compras, pero no los indicadores", () => {
+    // Es la misma frontera que el dashboard (`kpi:read`): si el asistente le
+    // diera los indicadores, sería la puerta de atrás de una pantalla que no ve.
+    expect(Object.keys(armarHerramientas(COMERCIO_ID, "empleado")).sort()).toEqual(
+      [...DE_STOCK, ...DE_PROVEEDORES].sort(),
+    );
+  });
+
+  test("sin rol, o con uno desconocido, quedan solo las de stock", () => {
+    expect(Object.keys(armarHerramientas(COMERCIO_ID, undefined)).sort()).toEqual(
+      [...DE_STOCK].sort(),
+    );
+    expect(Object.keys(armarHerramientas(COMERCIO_ID, "admin")).sort()).toEqual(
+      [...DE_STOCK].sort(),
+    );
+  });
+
+  test("al modelo le llegan las herramientas del rol de la sesión", async () => {
+    await responder(
+      COMERCIO_ID,
+      { pregunta: "¿qué es lo que más vendo?" },
+      { rol: "empleado" },
+    );
+
+    const { herramientas, instrucciones } = consultarModelo.mock.calls[0][0];
+
+    expect(herramientas).not.toHaveProperty("indicadoresDelNegocio");
+    expect(herramientas).toHaveProperty("proveedoresDeProducto");
+    // Y sabe por qué no la tiene, para no contestar "eso no existe".
+    expect(instrucciones).toBe(instruccionesPara("empleado"));
+    expect(instrucciones).toMatch(/solo los ven el propietario y el gerente/);
+  });
+
+  test("las instrucciones ya no dicen que no hay proveedores, pero sí que no hay precios", () => {
+    const instrucciones = instruccionesPara("propietario");
+
+    expect(instrucciones).not.toMatch(/acceso a proveedores/);
+    expect(instrucciones).toMatch(/no hay precios/);
+    expect(instrucciones).not.toMatch(/solo los ven el propietario/);
+  });
+
+  test("el modo limitado también recibe el rol", async () => {
+    hayProveedorConfigurado.mockReturnValue(false);
+
+    const resultado = await responder(
+      COMERCIO_ID,
+      { pregunta: "¿qué es lo que más vendo?" },
+      { rol: "empleado" },
+    );
+
+    expect(resultado.modo).toBe("limitado");
+    expect(resultado.respuesta).toMatch(/propietario y el gerente/);
+    expect(indicadoresDelNegocio).not.toHaveBeenCalled();
   });
 });
 

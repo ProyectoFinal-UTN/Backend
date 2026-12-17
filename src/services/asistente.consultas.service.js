@@ -7,11 +7,20 @@ import {
   ilike,
   inArray,
   lte,
+  max,
   or,
   sql,
 } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { movimiento, producto, stock, ubicacion } from "../db/schema.js";
+import {
+  movimiento,
+  producto,
+  productoProveedor,
+  proveedor,
+  stock,
+  ubicacion,
+} from "../db/schema.js";
+import { obtenerKpis } from "./kpis.service.js";
 
 /**
  * Consultas que el Asistente Inteligente puede correr sobre los datos del
@@ -149,28 +158,16 @@ export async function productosParaReponer(comercioId, { limite } = {}) {
 }
 
 /**
- * Stock de los productos que coinciden con lo que nombro el usuario.
+ * Productos activos que coinciden con lo que nombro el usuario.
  *
  * Busca por nombre parcial y por codigo de barras exacto en la misma consulta,
  * porque quien pregunta puede decir "¿cuanta coca me queda?" o pasar el codigo
  * leido del envase, y desde el texto no siempre se distingue cual de las dos
- * cosas es.
- *
- * Devuelve varias coincidencias a proposito. Si hay tres presentaciones de lo
- * mismo, el asistente las puede nombrar y repreguntar; si esta funcion eligiera
- * una sola, estaria adivinando en la capa equivocada.
+ * cosas es. La comparten el stock de un producto y sus proveedores (HU-33),
+ * para que "coca" encuentre lo mismo en las dos preguntas.
  */
-export async function stockDeProducto(comercioId, { busqueda, limite } = {}) {
-  const texto = typeof busqueda === "string" ? busqueda.trim() : "";
-
-  // Sin texto la consulta traeria el catalogo entero ordenado por nombre, que
-  // no es lo que se pregunto. Es un caso real: el modelo puede llamar a la
-  // herramienta sin argumento cuando la pregunta fue vaga.
-  if (!texto) {
-    return [];
-  }
-
-  const coincidencias = await db
+async function buscarProductos(comercioId, texto, limite) {
+  return db
     .select({
       id: producto.id,
       nombre: producto.nombre,
@@ -194,6 +191,31 @@ export async function stockDeProducto(comercioId, { busqueda, limite } = {}) {
     )
     .orderBy(asc(producto.nombre))
     .limit(acotar(limite, 5, LIMITE_MAXIMO));
+}
+
+/**
+ * Stock de los productos que coinciden con lo que nombro el usuario.
+ *
+ * Busca por nombre parcial y por codigo de barras exacto en la misma consulta,
+ * porque quien pregunta puede decir "¿cuanta coca me queda?" o pasar el codigo
+ * leido del envase, y desde el texto no siempre se distingue cual de las dos
+ * cosas es.
+ *
+ * Devuelve varias coincidencias a proposito. Si hay tres presentaciones de lo
+ * mismo, el asistente las puede nombrar y repreguntar; si esta funcion eligiera
+ * una sola, estaria adivinando en la capa equivocada.
+ */
+export async function stockDeProducto(comercioId, { busqueda, limite } = {}) {
+  const texto = typeof busqueda === "string" ? busqueda.trim() : "";
+
+  // Sin texto la consulta traeria el catalogo entero ordenado por nombre, que
+  // no es lo que se pregunto. Es un caso real: el modelo puede llamar a la
+  // herramienta sin argumento cuando la pregunta fue vaga.
+  if (!texto) {
+    return [];
+  }
+
+  const coincidencias = await buscarProductos(comercioId, texto, limite);
 
   if (coincidencias.length === 0) {
     return [];
@@ -412,5 +434,322 @@ export async function rotacionDeProductos(comercioId, { dias } = {}) {
         unidadesVendidas: medido?.unidadesVendidas ?? 0,
       };
     }),
+  };
+}
+
+/* ---------------------------------------------------------------------------
+ * Proveedores, compras e indicadores (HU-33)
+ *
+ * Lo que el asistente no sabia contestar desde el Sprint 2, aunque los datos
+ * existen desde E3 (HU-19 a HU-21) y E4 (HU-22 a HU-24). Mismo criterio que las
+ * de arriba: los numeros los calcula Postgres, el modelo solo elige cual
+ * llamar.
+ * ------------------------------------------------------------------------- */
+
+/** Cuantos productos de un proveedor se nombran antes de cortar. */
+const PRODUCTOS_POR_PROVEEDOR = 10;
+
+/** Ventana por defecto, en dias, de las preguntas sobre compras e indicadores. */
+const DIAS_POR_DEFECTO_GESTION = 30;
+
+/**
+ * Los datos de contacto de un proveedor, que es lo que se pregunta ("¿cual es
+ * el telefono de X?"). No incluye `activo` ni fechas: el asistente solo nombra
+ * proveedores activos, y para el resto esta la pantalla de Proveedores.
+ */
+const CONTACTO_DEL_PROVEEDOR = {
+  id: proveedor.id,
+  nombre: proveedor.nombre,
+  contacto: proveedor.contacto,
+  telefono: proveedor.telefono,
+  correo: proveedor.correo,
+  rubro: proveedor.rubro,
+  condicionesPago: proveedor.condicionesPago,
+};
+
+function textoDeBusqueda(busqueda) {
+  return typeof busqueda === "string" ? busqueda.trim() : "";
+}
+
+function sinId({ id: _id, ...resto }) {
+  return resto;
+}
+
+/**
+ * Datos de contacto de los proveedores activos que coinciden con lo nombrado
+ * (HU-19), con los productos que provee cada uno (HU-20).
+ *
+ * Busca en el nombre, en la persona de contacto y en el rubro: "¿el telefono
+ * de Juan?" o "¿quien me trae las bebidas?" son preguntas reales y ninguna
+ * dice el nombre del proveedor. Sin texto lista los proveedores del comercio,
+ * que es "¿quienes son mis proveedores?".
+ */
+export async function datosDeProveedor(comercioId, { busqueda, limite } = {}) {
+  const texto = textoDeBusqueda(busqueda);
+
+  const condiciones = [
+    eq(proveedor.comercioId, comercioId),
+    eq(proveedor.activo, true),
+  ];
+
+  if (texto) {
+    condiciones.push(
+      or(
+        ilike(proveedor.nombre, `%${texto}%`),
+        ilike(proveedor.contacto, `%${texto}%`),
+        ilike(proveedor.rubro, `%${texto}%`),
+      ),
+    );
+  }
+
+  const proveedores = await db
+    .select(CONTACTO_DEL_PROVEEDOR)
+    .from(proveedor)
+    .where(and(...condiciones))
+    .orderBy(asc(proveedor.nombre))
+    .limit(acotar(limite, texto ? 5 : LIMITE_POR_DEFECTO, LIMITE_MAXIMO));
+
+  if (proveedores.length === 0) {
+    return [];
+  }
+
+  const productos = await db
+    .select({
+      proveedorId: productoProveedor.proveedorId,
+      nombre: producto.nombre,
+    })
+    .from(productoProveedor)
+    .innerJoin(producto, eq(producto.id, productoProveedor.productoId))
+    .where(
+      and(
+        eq(productoProveedor.comercioId, comercioId),
+        eq(producto.activo, true),
+        inArray(
+          productoProveedor.proveedorId,
+          proveedores.map((fila) => fila.id),
+        ),
+      ),
+    )
+    .orderBy(asc(producto.nombre));
+
+  return proveedores.map((fila) => {
+    const suyos = productos
+      .filter((p) => p.proveedorId === fila.id)
+      .map((p) => p.nombre);
+
+    return {
+      ...sinId(fila),
+      totalProductos: suyos.length,
+      productos: suyos.slice(0, PRODUCTOS_POR_PROVEEDOR),
+    };
+  });
+}
+
+/**
+ * A quien se le compra un producto (HU-20), con el contacto de cada proveedor.
+ *
+ * Es "¿a quien le compro la yerba?": se buscan los productos igual que en el
+ * stock y se traen sus proveedores activos en una sola consulta mas. Un
+ * producto sin proveedores asociados viaja con la lista vacia, para que el
+ * asistente diga que no tiene ninguno cargado en vez de "no lo encontre".
+ */
+export async function proveedoresDeProducto(
+  comercioId,
+  { busqueda, limite } = {},
+) {
+  const texto = textoDeBusqueda(busqueda);
+
+  if (!texto) {
+    return [];
+  }
+
+  const coincidencias = await buscarProductos(comercioId, texto, limite);
+
+  if (coincidencias.length === 0) {
+    return [];
+  }
+
+  const asociados = await db
+    .select({ productoId: productoProveedor.productoId, ...CONTACTO_DEL_PROVEEDOR })
+    .from(productoProveedor)
+    .innerJoin(proveedor, eq(proveedor.id, productoProveedor.proveedorId))
+    .where(
+      and(
+        eq(productoProveedor.comercioId, comercioId),
+        eq(proveedor.activo, true),
+        inArray(
+          productoProveedor.productoId,
+          coincidencias.map((fila) => fila.id),
+        ),
+      ),
+    )
+    .orderBy(asc(proveedor.nombre));
+
+  return coincidencias.map((fila) => ({
+    nombre: fila.nombre,
+    codigoBarras: fila.codigoBarras,
+    unidadMedida: fila.unidadMedida,
+    proveedores: asociados
+      .filter((a) => a.productoId === fila.id)
+      .map(({ productoId: _productoId, ...contacto }) => sinId(contacto)),
+  }));
+}
+
+/**
+ * Que se le compro a un proveedor en los ultimos `dias` (HU-21), agrupado por
+ * producto.
+ *
+ * Agrupado y no fila por fila: "¿que le compre a X este mes?" se contesta con
+ * "40 yerbas y 12 azucares", no con cuarenta renglones. Igual que el historial
+ * de HU-21, sin montos —el modelo no guarda precios— y con los proveedores
+ * dados de baja incluidos: se les compro igual.
+ */
+export async function comprasAProveedor(
+  comercioId,
+  { busqueda, dias, limite } = {},
+) {
+  const texto = textoDeBusqueda(busqueda);
+  const ventana = acotar(dias, DIAS_POR_DEFECTO_GESTION, DIAS_MAXIMOS);
+  const desde = new Date(Date.now() - ventana * 24 * 60 * 60 * 1000);
+
+  if (!texto) {
+    return { desde, dias: ventana, proveedores: [] };
+  }
+
+  const proveedores = await db
+    .select({ id: proveedor.id, nombre: proveedor.nombre })
+    .from(proveedor)
+    .where(
+      and(
+        eq(proveedor.comercioId, comercioId),
+        ilike(proveedor.nombre, `%${texto}%`),
+      ),
+    )
+    .orderBy(asc(proveedor.nombre))
+    .limit(acotar(limite, 3, 5));
+
+  if (proveedores.length === 0) {
+    return { desde, dias: ventana, proveedores: [] };
+  }
+
+  const unidades = sql`coalesce(sum(${movimiento.cantidad}), 0)`;
+
+  const filas = await db
+    .select({
+      proveedorId: movimiento.proveedorId,
+      producto: producto.nombre,
+      unidadMedida: producto.unidadMedida,
+      compras: sql`count(*)`.mapWith(Number),
+      unidades: unidades.mapWith(Number),
+      ultimaCompra: max(movimiento.fecha),
+    })
+    .from(movimiento)
+    .innerJoin(producto, eq(producto.id, movimiento.productoId))
+    .where(
+      and(
+        eq(movimiento.comercioId, comercioId),
+        eq(movimiento.tipo, "compra"),
+        gte(movimiento.fecha, desde),
+        inArray(
+          movimiento.proveedorId,
+          proveedores.map((fila) => fila.id),
+        ),
+      ),
+    )
+    .groupBy(
+      movimiento.proveedorId,
+      producto.id,
+      producto.nombre,
+      producto.unidadMedida,
+    )
+    .orderBy(sql`${unidades} desc`, asc(producto.nombre));
+
+  return {
+    desde,
+    dias: ventana,
+    proveedores: proveedores.map(({ id, nombre }) => {
+      const suyas = filas.filter((fila) => fila.proveedorId === id);
+      const ultimas = suyas
+        .map((fila) => fila.ultimaCompra)
+        .filter(Boolean)
+        .map((fecha) => new Date(fecha).getTime());
+
+      return {
+        nombre,
+        compras: suyas.reduce((suma, fila) => suma + fila.compras, 0),
+        unidades: suyas.reduce((suma, fila) => suma + fila.unidades, 0),
+        ultimaCompra: ultimas.length ? new Date(Math.max(...ultimas)) : null,
+        productos: suyas
+          .slice(0, PRODUCTOS_POR_PROVEEDOR)
+          .map(({ proveedorId: _p, ultimaCompra: _u, ...resto }) => resto),
+      };
+    }),
+  };
+}
+
+/**
+ * Los indicadores del negocio de los ultimos `dias` (HU-22 a HU-24): lo mas
+ * vendido, lo que tiene stock y no se vende, y las compras por proveedor.
+ *
+ * No recalcula nada: los KPIs salen de `obtenerKpis`, la misma funcion (y la
+ * misma cache) que el dashboard, asi el asistente y la pantalla no pueden dar
+ * numeros distintos. "Lo que no se vende" sale de `rotacionDeProductos`
+ * (HU-27), que trae los nombres y no solo cuantos son.
+ *
+ * Devuelve un resumen chico y no los KPIs enteros: la serie por dia y el
+ * detalle por ubicacion son para graficar, y en el contexto del modelo solo
+ * suman tokens y latencia (RNF2).
+ *
+ * Quien puede llamarla lo decide `asistente.service.js` con la matriz de
+ * permisos (`kpi:read`): esta funcion no sabe de roles, igual que el resto.
+ */
+export async function indicadoresDelNegocio(comercioId, { dias } = {}) {
+  const ventana = acotar(dias, DIAS_POR_DEFECTO_GESTION, DIAS_MAXIMOS);
+
+  const [kpis, rotacion] = await Promise.all([
+    obtenerKpis(comercioId, { dias: String(ventana) }),
+    rotacionDeProductos(comercioId, { dias: ventana }),
+  ]);
+
+  const sinVentas = rotacion.productos.filter((p) => p.ventas === 0);
+  const compras = kpis.comprasPorProveedor;
+
+  return {
+    dias: ventana,
+    stock: {
+      productos: kpis.stock.productos,
+      sinStock: kpis.stock.sinStock,
+      bajoUmbral: kpis.stock.bajoUmbral,
+    },
+    ventas: {
+      ventas: kpis.rotacion.ventas,
+      unidadesVendidas: kpis.rotacion.unidadesVendidas,
+    },
+    masVendidos: kpis.rotacion.masVendidos.map((mv) => ({
+      producto: mv.producto.nombre,
+      unidadMedida: mv.producto.unidadMedida,
+      ventas: mv.ventas,
+      unidadesVendidas: mv.unidadesVendidas,
+      stockActual: mv.stockActual,
+      diasDeCobertura: mv.diasDeCobertura,
+    })),
+    conStockYSinVentas: {
+      cantidad: sinVentas.length,
+      productos: sinVentas.slice(0, LIMITE_POR_DEFECTO).map((p) => ({
+        producto: p.nombre,
+        unidadMedida: p.unidadMedida,
+        enStock: p.enStock,
+      })),
+    },
+    comprasPorProveedor: {
+      compras: compras.compras,
+      unidades: compras.unidades,
+      proveedores: compras.proveedores.map((fila) => ({
+        proveedor: fila.proveedor.nombre,
+        compras: fila.compras,
+        unidades: fila.unidades,
+      })),
+      sinProveedor: compras.sinProveedor,
+    },
   };
 }

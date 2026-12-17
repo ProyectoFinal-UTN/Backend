@@ -15,7 +15,7 @@ router.use(requireAuth);
  * @openapi
  * /api/asistente/consultas:
  *   post:
- *     summary: Consulta en lenguaje natural sobre los datos del comercio (HU-26)
+ *     summary: Consulta en lenguaje natural sobre los datos del comercio (HU-26, HU-33)
  *     description: >
  *       Recibe una pregunta escrita como la diría un comerciante ("¿qué tengo
  *       que reponer?", "¿cuánta harina me queda?") y devuelve la respuesta en
@@ -34,8 +34,17 @@ router.use(requireAuth);
  *       que la respuesta es limitada. Un 5xx acá significa otra cosa.
  *
  *
- *       Todavía no puede responder sobre proveedores ni precios: la tabla
- *       PROVEEDOR llega con HU-19.
+ *       Desde HU-33 también responde sobre proveedores (a quién se le compra
+ *       un producto, datos de contacto, qué se le compró en un período) y,
+ *       solo a los roles con `kpi:read` (propietario y gerente), sobre los
+ *       indicadores del dashboard: lo más vendido, lo que no se vende y las
+ *       compras por proveedor. Las herramientas del modelo se arman según el
+ *       rol de la sesión; un empleado que pregunta por indicadores recibe una
+ *       respuesta que le explica que no tiene acceso.
+ *
+ *
+ *       Todavía no puede responder sobre precios ni montos: el modelo de datos
+ *       no los guarda.
  *     tags: [Asistente]
  *     requestBody:
  *       required: true

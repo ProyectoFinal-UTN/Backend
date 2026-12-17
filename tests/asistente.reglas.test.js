@@ -13,18 +13,28 @@ const productosParaReponer = jest.fn();
 const stockDeProducto = jest.fn();
 const movimientosRecientes = jest.fn();
 const resumenDeActividad = jest.fn();
+const datosDeProveedor = jest.fn();
+const proveedoresDeProducto = jest.fn();
+const comprasAProveedor = jest.fn();
+const indicadoresDelNegocio = jest.fn();
 
 jest.unstable_mockModule("../src/services/asistente.consultas.service.js", () => ({
   productosParaReponer,
   stockDeProducto,
   movimientosRecientes,
   resumenDeActividad,
+  datosDeProveedor,
+  proveedoresDeProducto,
+  comprasAProveedor,
+  indicadoresDelNegocio,
 }));
 
 const {
   MENSAJE_AYUDA,
   MENSAJE_GENERICO,
-  MENSAJE_SIN_DATOS,
+  MENSAJE_SIN_ACCESO_INDICADORES,
+  MENSAJE_SIN_ACCESO_PROVEEDORES,
+  MENSAJE_SIN_PRECIOS,
   detectarIntencion,
   normalizar,
   responderPorReglas,
@@ -38,6 +48,9 @@ beforeEach(() => {
   stockDeProducto.mockResolvedValue([]);
   movimientosRecientes.mockResolvedValue({ movimientos: [] });
   resumenDeActividad.mockResolvedValue({ porTipo: [] });
+  datosDeProveedor.mockResolvedValue([]);
+  proveedoresDeProducto.mockResolvedValue([]);
+  comprasAProveedor.mockResolvedValue({ dias: 30, proveedores: [] });
 });
 
 describe("normalizar", () => {
@@ -74,8 +87,32 @@ describe("detectarIntencion — tabla de preguntas reales", () => {
     ["ajustes de los últimos 15 días", { intencion: "movimientos", dias: 15, tipo: "ajuste" }],
     ["últimos movimientos", { intencion: "movimientos", dias: 7, tipo: undefined }],
 
-    ["¿Cuánto me cobra mi proveedor?", { intencion: "sinDatos" }],
-    ["¿A qué precio vendo la yerba?", { intencion: "sinDatos" }],
+    ["¿Cuánto me cobra mi proveedor?", { intencion: "sinPrecios" }],
+    ["¿A qué precio vendo la yerba?", { intencion: "sinPrecios" }],
+    ["¿Cuánto gasté en compras este mes?", { intencion: "sinPrecios" }],
+
+    // HU-33: proveedores, compras e indicadores.
+    ["¿A quién le compro la yerba?", { intencion: "proveedores", busqueda: "yerba" }],
+    ["¿A quién le tengo que comprar azúcar?", { intencion: "proveedores", busqueda: "azucar" }],
+    ["¿Quién me vende la coca?", { intencion: "proveedores", busqueda: "coca" }],
+    ["¿Cuál es el teléfono de Distribuidora Sur?", { intencion: "proveedores", busqueda: "distribuidora sur" }],
+    ["¿Quiénes son mis proveedores?", { intencion: "proveedores", busqueda: "" }],
+    [
+      "¿Qué le compré a Distribuidora Sur este mes?",
+      { intencion: "comprasProveedor", busqueda: "distribuidora sur", dias: 30 },
+    ],
+    [
+      "compras al proveedor Sur de los últimos 15 días",
+      { intencion: "comprasProveedor", busqueda: "sur", dias: 15 },
+    ],
+    [
+      "¿A quién le compro la Coca-Cola 500ml?",
+      { intencion: "proveedores", busqueda: "coca cola 500ml" },
+    ],
+    ["¿Qué es lo que más vendo?", { intencion: "indicadores", dias: 30, foco: "masVendidos" }],
+    ["¿Qué productos no se venden?", { intencion: "indicadores", dias: 30, foco: "sinVentas" }],
+    ["¿A quién le compré más esta semana?", { intencion: "indicadores", dias: 7, foco: "compras" }],
+    ["¿Cómo vienen mis indicadores?", { intencion: "indicadores", dias: 30, foco: "todos" }],
 
     ["¿Cuánta yerba me queda?", { intencion: "stock", busqueda: "yerba" }],
     ["¿Tengo coca?", { intencion: "stock", busqueda: "coca" }],
@@ -310,12 +347,202 @@ describe("responderPorReglas — movimientos y resumen", () => {
   });
 });
 
+describe("responderPorReglas — proveedores (HU-33)", () => {
+  const SUR = {
+    nombre: "Distribuidora Sur",
+    contacto: "Juan Pérez",
+    telefono: "11 4444-5555",
+    correo: "ventas@sur.com",
+    rubro: "Almacén",
+    condicionesPago: "30 días",
+    totalProductos: 4,
+    productos: ["Azúcar", "Harina", "Yerba", "Fideos"],
+  };
+
+  test("a quién le compro un producto: nombra al proveedor con su contacto", async () => {
+    proveedoresDeProducto.mockResolvedValue([
+      { nombre: "Yerba Playadito", proveedores: [SUR] },
+    ]);
+
+    expect(
+      await responderPorReglas(COMERCIO_ID, "¿A quién le compro la yerba?", {
+        rol: "empleado",
+      }),
+    ).toBe(
+      "El proveedor de Yerba Playadito es Distribuidora Sur (contacto Juan Pérez, tel. 11 4444-5555, ventas@sur.com).",
+    );
+    // Primero probó si "yerba" era un proveedor, después un producto.
+    expect(datosDeProveedor).toHaveBeenCalledWith(COMERCIO_ID, { busqueda: "yerba" });
+    expect(proveedoresDeProducto).toHaveBeenCalledWith(COMERCIO_ID, { busqueda: "yerba" });
+  });
+
+  test("un producto sin proveedores lo dice, en vez de «no lo encontré»", async () => {
+    proveedoresDeProducto.mockResolvedValue([{ nombre: "Alfajor", proveedores: [] }]);
+
+    expect(
+      await responderPorReglas(COMERCIO_ID, "¿quién me vende alfajor?", { rol: "gerente" }),
+    ).toMatch(/^Alfajor no tiene proveedores asociados/);
+  });
+
+  test("los datos de un proveedor, con lo que provee", async () => {
+    datosDeProveedor.mockResolvedValue([SUR]);
+
+    expect(
+      await responderPorReglas(COMERCIO_ID, "teléfono de Distribuidora Sur", {
+        rol: "empleado",
+      }),
+    ).toBe(
+      "Distribuidora Sur: contacto Juan Pérez, tel. 11 4444-5555, ventas@sur.com. Condiciones de pago: 30 días. Te provee Azúcar, Harina, Yerba y 1 más.",
+    );
+    expect(proveedoresDeProducto).not.toHaveBeenCalled();
+  });
+
+  test("sin nombre, lista los proveedores", async () => {
+    datosDeProveedor.mockResolvedValue([SUR, { ...SUR, nombre: "Bebidas Norte", contacto: null, telefono: null, correo: null }]);
+
+    expect(
+      await responderPorReglas(COMERCIO_ID, "¿quiénes son mis proveedores?", { rol: "empleado" }),
+    ).toBe(
+      "Tus proveedores (2):\n• Distribuidora Sur: contacto Juan Pérez, tel. 11 4444-5555, ventas@sur.com\n• Bebidas Norte: sin datos de contacto cargados",
+    );
+    expect(datosDeProveedor).toHaveBeenCalledWith(COMERCIO_ID, {});
+  });
+
+  test("ni proveedor ni producto: lo dice con el nombre buscado", async () => {
+    expect(
+      await responderPorReglas(COMERCIO_ID, "¿quién me vende fernet?", { rol: "empleado" }),
+    ).toBe("No encontré ningún proveedor ni producto que se llame «fernet».");
+  });
+
+  test("qué le compré a un proveedor, agrupado por producto", async () => {
+    comprasAProveedor.mockResolvedValue({
+      dias: 30,
+      proveedores: [
+        {
+          nombre: "Distribuidora Sur",
+          compras: 3,
+          unidades: 52,
+          productos: [
+            { producto: "Yerba", unidadMedida: "unidad", compras: 2, unidades: 40 },
+            { producto: "Azúcar", unidadMedida: "kg", compras: 1, unidades: 12 },
+          ],
+        },
+      ],
+    });
+
+    expect(
+      await responderPorReglas(
+        COMERCIO_ID,
+        "¿Qué le compré a Distribuidora Sur este mes?",
+        { rol: "empleado" },
+      ),
+    ).toBe(
+      "A Distribuidora Sur le hiciste 3 compras en los últimos 30 días:\n• Yerba: 40 unidades (2 compras)\n• Azúcar: 12 kg (1 compra)",
+    );
+    expect(comprasAProveedor).toHaveBeenCalledWith(COMERCIO_ID, {
+      busqueda: "distribuidora sur",
+      dias: 30,
+    });
+  });
+
+  test("un proveedor al que no se le compró en la ventana", async () => {
+    comprasAProveedor.mockResolvedValue({
+      dias: 7,
+      proveedores: [{ nombre: "Distribuidora Sur", compras: 0, unidades: 0, productos: [] }],
+    });
+
+    expect(
+      await responderPorReglas(COMERCIO_ID, "¿qué le compré a sur esta semana?", { rol: "empleado" }),
+    ).toBe("No le compraste nada a Distribuidora Sur en los últimos 7 días.");
+  });
+
+  test("sin rol no contesta proveedores", async () => {
+    expect(await responderPorReglas(COMERCIO_ID, "¿A quién le compro la yerba?")).toBe(
+      MENSAJE_SIN_ACCESO_PROVEEDORES,
+    );
+    expect(proveedoresDeProducto).not.toHaveBeenCalled();
+  });
+});
+
+describe("responderPorReglas — indicadores (HU-33)", () => {
+  const INDICADORES = {
+    dias: 30,
+    stock: { productos: 12, sinStock: 1, bajoUmbral: 2 },
+    ventas: { ventas: 25, unidadesVendidas: 60 },
+    masVendidos: [
+      {
+        producto: "Coca-Cola 500 ml",
+        unidadMedida: "unidad",
+        ventas: 10,
+        unidadesVendidas: 30,
+        stockActual: 15,
+        diasDeCobertura: 15,
+      },
+      {
+        producto: "Yerba",
+        unidadMedida: "unidad",
+        ventas: 1,
+        unidadesVendidas: 1,
+        stockActual: 0,
+        diasDeCobertura: null,
+      },
+    ],
+    conStockYSinVentas: {
+      cantidad: 1,
+      productos: [{ producto: "Fernet", unidadMedida: "unidad", enStock: 6 }],
+    },
+    comprasPorProveedor: {
+      compras: 4,
+      unidades: 80,
+      proveedores: [{ proveedor: "Distribuidora Sur", compras: 3, unidades: 70 }],
+      sinProveedor: { compras: 1, unidades: 10 },
+    },
+  };
+
+  beforeEach(() => {
+    indicadoresDelNegocio.mockResolvedValue(INDICADORES);
+  });
+
+  test("lo más vendido, con los días de cobertura cuando se pueden calcular", async () => {
+    expect(
+      await responderPorReglas(COMERCIO_ID, "¿Qué es lo que más vendo?", { rol: "gerente" }),
+    ).toBe(
+      "Lo más vendido en los últimos 30 días:\n• Coca-Cola 500 ml: 30 unidades en 10 ventas; con el stock actual te alcanza para unos 15 días\n• Yerba: 1 unidad en 1 venta",
+    );
+    expect(indicadoresDelNegocio).toHaveBeenCalledWith(COMERCIO_ID, { dias: 30 });
+  });
+
+  test("lo que tiene stock y no se vende", async () => {
+    expect(
+      await responderPorReglas(COMERCIO_ID, "¿qué productos no se venden?", { rol: "propietario" }),
+    ).toBe(
+      "Tenés 1 producto con stock que no se vendió en los últimos 30 días:\n• Fernet (6 unidades en stock)",
+    );
+  });
+
+  test("las compras por proveedor, con las que no tienen proveedor", async () => {
+    expect(
+      await responderPorReglas(COMERCIO_ID, "¿a quién le compré más este mes?", { rol: "propietario" }),
+    ).toBe(
+      "En los últimos 30 días hiciste 4 compras (80 unidades). Por proveedor:\n• Distribuidora Sur: 3 compras, 70 unidades\n• Sin proveedor: 1 compra, 10 unidades",
+    );
+  });
+
+  test("el empleado no ve los indicadores, igual que en el dashboard", async () => {
+    expect(
+      await responderPorReglas(COMERCIO_ID, "¿Qué es lo que más vendo?", { rol: "empleado" }),
+    ).toBe(MENSAJE_SIN_ACCESO_INDICADORES);
+    expect(indicadoresDelNegocio).not.toHaveBeenCalled();
+  });
+});
+
 describe("responderPorReglas — lo que no sabe", () => {
-  test("proveedores y precios: dice que todavía no los tiene", async () => {
+  test("precios: dice que todavía no hay", async () => {
     expect(await responderPorReglas(COMERCIO_ID, "¿cuánto me cobra el proveedor?")).toBe(
-      MENSAJE_SIN_DATOS,
+      MENSAJE_SIN_PRECIOS,
     );
     expect(stockDeProducto).not.toHaveBeenCalled();
+    expect(datosDeProveedor).not.toHaveBeenCalled();
   });
 
   test("algo que no reconoce: explica qué se puede preguntar", async () => {

@@ -2,6 +2,7 @@ import "dotenv/config";
 import bcrypt from "bcryptjs";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { APIError } from "better-auth/api";
 import { organization } from "better-auth/plugins/organization";
 import { db } from "../db/client.js";
 import * as schema from "../db/schema.js";
@@ -9,6 +10,10 @@ import { eq } from "drizzle-orm";
 import { crearComercioParaPropietario } from "../services/comercios.service.js";
 import { registrarAcceso } from "../services/auditoria.service.js";
 import { aceptarInvitacion } from "../services/miembros.service.js";
+import {
+  altaPermitida,
+  puedeTenerComercioPropio,
+} from "../services/habilitacion.service.js";
 import {
   MINUTOS_DE_VIGENCIA,
   enviarRecuperacion,
@@ -149,6 +154,26 @@ export const auth = betterAuth({
         // si se está registrando desde un link de invitación (HU-4), en vez de
         // eso se lo suma al comercio que lo invitó: un empleado de kiosco no
         // quiere su propio kiosco, y crearle uno dejaría datos basura.
+        //
+        // Antes de cualquiera de los dos se decide si el alta va (T-27): en
+        // producción solo entra un correo habilitado o alguien con una
+        // invitación vigente. Se corta acá, antes del INSERT, y no en `after`:
+        // así un alta rechazada no deja ni el usuario ni el comercio.
+        before: async (user, contexto) => {
+          const permitida = await altaPermitida({
+            correo: user.email,
+            invitacionId: contexto?.body?.invitacionId,
+          });
+
+          if (!permitida) {
+            throw new APIError("FORBIDDEN", {
+              code: "REGISTRO_NO_HABILITADO",
+              message:
+                "Este correo todavía no está habilitado para crear un comercio.",
+            });
+          }
+        },
+
         after: async (user, contexto) => {
           // Este hook corre DESPUES de que la transaccion del alta commitea
           // (Better Auth lo encola con queueAfterTransactionHook), asi que un
@@ -168,6 +193,20 @@ export const auth = betterAuth({
               // Invitación vencida, ya usada o inexistente. No se lo deja
               // colgado: sigue por el camino normal y se queda con su propio
               // comercio, que es mejor que una cuenta inservible.
+              //
+              // Salvo que no pueda tener uno (T-27). `before` ya dejó pasar el
+              // alta porque la invitación estaba vigente, pero entre los dos
+              // hooks alguien más pudo usarla: con el mismo link, otra persona
+              // se llevaría un comercio sin estar habilitada. Queda sin
+              // comercio, y `obtenerContextoDeComercio` tampoco se lo crea.
+              if (!puedeTenerComercioPropio(user.email)) {
+                console.warn(
+                  `[auth] no se pudo usar la invitación ${invitacionId} de ${user.email}, y el correo no está habilitado: queda sin comercio`,
+                  error.message,
+                );
+                return;
+              }
+
               console.warn(
                 `[auth] no se pudo usar la invitación ${invitacionId} de ${user.email}; se le crea comercio propio`,
                 error.message,

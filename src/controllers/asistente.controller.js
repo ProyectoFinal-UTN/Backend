@@ -16,9 +16,12 @@ import * as asistenteService from "../services/asistente.service.js";
 
 export async function consultar(req, res, next) {
   try {
+    // El rol tambien sale de la sesion: decide que herramientas se le ofrecen
+    // al modelo (HU-33), y no lo puede elegir quien escribe la pregunta.
     const respuesta = await asistenteService.responder(
       req.comercioId,
       req.body,
+      { rol: req.rol },
     );
     res.status(200).json(respuesta);
   } catch (error) {

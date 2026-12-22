@@ -8,6 +8,7 @@ import { toNodeHandler } from "better-auth/node";
 import { auth } from "./lib/auth.js";
 import { auditarCambios } from "./middlewares/auditoria.middleware.js";
 import { bloquearOrganizacionDirecta } from "./middlewares/auth.middleware.js";
+import { manejarErrores } from "./middlewares/errores.middleware.js";
 import comerciosRoutes from "./routes/comercios.routes.js";
 import alertasRoutes from "./routes/alertas.routes.js";
 import asistenteRoutes from "./routes/asistente.routes.js";
@@ -340,19 +341,5 @@ app.use("/api/push", pushRoutes);
 app.use("/api/reportes", reportesRoutes);
 
 // Manejador de errores: cierra la cadena para que un throw en un service no
-// deje la request colgada. Va siempre ultimo.
-//
-// Los errores de negocio traen su propio `status` y su mensaje se devuelve tal
-// cual. Un 500 es un bug: se loguea entero para poder diagnosticarlo, pero al
-// cliente se le manda un mensaje generico para no filtrar detalles internos.
-app.use((error, req, res, _next) => {
-  const status = error.status || error.statusCode || 500;
-
-  if (status === 500) {
-    console.error(`[${req.method} ${req.originalUrl}]`, error);
-  }
-
-  res.status(status).json({
-    error: status === 500 ? "Error interno del servidor" : error.message,
-  });
-});
+// deje la request colgada. Va siempre ultimo. Ver errores.middleware.js.
+app.use(manejarErrores);

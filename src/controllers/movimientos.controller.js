@@ -1,4 +1,5 @@
 import * as movimientosService from "../services/movimientos.service.js";
+import * as operacionService from "../services/movimientosOperacion.service.js";
 
 /**
  * Controllers del registro de movimientos de stock (HU-13).
@@ -30,6 +31,20 @@ export async function registrar(req, res, next) {
       req.body,
     );
     res.status(201).json(registrado);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Venta o compra de varios productos en una sola operacion (HU-34). */
+export async function registrarOperacion(req, res, next) {
+  try {
+    const registrada = await operacionService.registrarOperacion(
+      req.comercioId,
+      req.usuario.id,
+      req.body,
+    );
+    res.status(201).json(registrada);
   } catch (error) {
     next(error);
   }

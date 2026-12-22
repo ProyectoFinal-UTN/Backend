@@ -107,6 +107,13 @@ app.use(
  *     responses:
  *       200:
  *         description: Cuenta creada. Devuelve el usuario y setea la cookie de sesion.
+ *       403:
+ *         description: >
+ *           El registro esta cerrado y el correo no esta habilitado
+ *           (`REGISTRO_NO_HABILITADO`, T-27). En produccion solo se registra
+ *           un correo de `CORREOS_HABILITADOS` o alguien con una invitacion
+ *           vigente; fuera de produccion el registro queda abierto, salvo
+ *           `REGISTRO_ABIERTO=false`. No se crea nada en la base.
  *       422:
  *         description: >
  *           El correo ya esta registrado

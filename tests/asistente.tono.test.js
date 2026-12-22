@@ -32,6 +32,11 @@ jest.unstable_mockModule("../src/services/asistente.consultas.service.js", () =>
   stockDeProducto: jest.fn(async () => []),
   movimientosRecientes: jest.fn(async () => ({ movimientos: [] })),
   resumenDeActividad: jest.fn(async () => ({ porTipo: [] })),
+  // HU-33: las importa `asistente.reglas.service.js`; acá no se usan.
+  datosDeProveedor: jest.fn(async () => []),
+  proveedoresDeProducto: jest.fn(async () => []),
+  comprasAProveedor: jest.fn(async () => ({ dias: 30, proveedores: [] })),
+  indicadoresDelNegocio: jest.fn(async () => ({})),
 }));
 
 const { REGLAS_DE_TONO } = await import("../src/services/asistente.tono.js");

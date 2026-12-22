@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "@jest/globals";
 import request from "supertest";
-import { and, eq, inArray, like } from "drizzle-orm";
+import { and, eq, inArray, like, sql } from "drizzle-orm";
 import { app } from "../src/app.js";
 import { cerrarConexion, db } from "../src/db/client.js";
 import {
@@ -8,8 +8,12 @@ import {
   comercio,
   member,
   organization,
+  producto,
+  stock,
   user,
 } from "../src/db/schema.js";
+import { evaluarAlertaDeStock } from "../src/services/alertas.service.js";
+import { aplicarMovimiento } from "../src/services/movimientos.service.js";
 
 /**
  * Test de integracion de HU-17 (alertas de reposicion en el dashboard).
@@ -526,6 +530,207 @@ describe("GET /api/alertas — el umbral como segundo disparador", () => {
     await cambiarUmbral(tienda.cookie, producto.id, 0);
 
     expect(alertaDe(await consultar(tienda.cookie), producto.id)).toBeUndefined();
+  });
+});
+
+describe("Concurrencia: el candado del producto no arma deadlock", () => {
+  // Cuantas veces se repite cada carrera. Un deadlock depende de como se
+  // intercalen las dos transacciones, asi que una sola vuelta puede pasar de
+  // casualidad. Con `FOR UPDATE` en `leerSituacion` el primer caso fallaba en
+  // la gran mayoria de las vueltas.
+  const RONDAS = 10;
+
+  /** Stock total del producto en el comercio, leido de la base. */
+  async function totalEnStock(productoId) {
+    const [fila] = await db
+      .select({ total: sql`coalesce(sum(${stock.cantidad}), 0)::int` })
+      .from(stock)
+      .where(eq(stock.productoId, productoId));
+
+    return fila.total;
+  }
+
+  /** Las alertas activas del producto, leidas de la base. */
+  async function activasDe(productoId) {
+    const filas = await filasDe(productoId);
+    return filas.filter((fila) => fila.estado === "activa");
+  }
+
+  test("dos ventas simultáneas del mismo producto desde ubicaciones distintas no terminan en 500", async () => {
+    const producto = await crearProducto(tienda.cookie, {
+      nombre: "Yerba en dos ubicaciones",
+      umbralMinimo: 5,
+      stockActual: 30,
+    });
+    await comprar(tienda.cookie, producto.id, 30, depositoId);
+
+    for (let ronda = 0; ronda < RONDAS; ronda += 1) {
+      const respuestas = await Promise.all([
+        mover(tienda.cookie, {
+          productoId: producto.id,
+          tipo: "venta",
+          cantidad: 1,
+          ubicacionId: salonId,
+        }),
+        mover(tienda.cookie, {
+          productoId: producto.id,
+          tipo: "venta",
+          cantidad: 1,
+          ubicacionId: depositoId,
+        }),
+      ]);
+
+      expect(respuestas.map((r) => r.status)).toEqual([201, 201]);
+    }
+
+    expect(await totalEnStock(producto.id)).toBe(60 - 2 * RONDAS);
+  });
+
+  // Por HTTP la ventana en que se cruzan los candados es tan chica que este
+  // test casi nunca reproducia el deadlock con `FOR UPDATE`: lo que prueba es
+  // que, con requests reales a la par, la alerta termina coherente. La prueba
+  // de que el deadlock ya no existe es el test de "orden forzado", abajo.
+  test("cambiar el umbral a la par de una venta no termina en 500 y la alerta queda coherente", async () => {
+    const producto = await crearProducto(tienda.cookie, {
+      nombre: "Aceite con umbral cambiante",
+      umbralMinimo: 5,
+      stockActual: 40,
+    });
+
+    for (let ronda = 0; ronda < RONDAS; ronda += 1) {
+      const [umbral, venta] = await Promise.all([
+        request(app)
+          .put(`/api/productos/${producto.id}/umbral`)
+          .set("Cookie", tienda.cookie)
+          // Alterna entre un umbral que alerta y uno que no, para que cada
+          // vuelta abra o cierre la alerta.
+          .send({ umbralMinimo: ronda % 2 === 0 ? 50 : 1 }),
+        mover(tienda.cookie, {
+          productoId: producto.id,
+          tipo: "venta",
+          cantidad: 1,
+          ubicacionId: salonId,
+        }),
+      ]);
+
+      expect(umbral.status).toBe(200);
+      expect(venta.status).toBe(201);
+    }
+
+    // La ultima vuelta (impar) deja el umbral en 1 con 30 unidades: no hay
+    // nada que reponer y no puede quedar ninguna alerta activa colgada.
+    expect(await totalEnStock(producto.id)).toBe(40 - RONDAS);
+    expect(await activasDe(producto.id)).toHaveLength(0);
+  });
+
+  test("cambio de umbral y movimiento cruzados en el peor orden posible: ninguno aborta (orden forzado)", async () => {
+    // El test de arriba va por HTTP y depende de que las dos requests se
+    // intercalen justo; en la practica casi nunca pasa. Este fuerza el orden
+    // exacto en que se cruzaban los candados con `FOR UPDATE`:
+    //
+    //   1. el cambio de umbral hace su UPDATE de `producto`;
+    //   2. el movimiento inserta su fila (la FK toma KEY SHARE del producto);
+    //   3. los dos evaluan la alerta.
+    //
+    // Con FOR UPDATE, el paso 3 del umbral esperaba el KEY SHARE del
+    // movimiento y el del movimiento esperaba el UPDATE: Postgres abortaba
+    // uno con 40P01. Asi el deadlock, si existe, ocurre siempre.
+    const creado = await crearProducto(tienda.cookie, {
+      nombre: "Arroz orden forzado",
+      umbralMinimo: 5,
+      stockActual: 20,
+    });
+    const [{ comercioId }] = await db
+      .select({ comercioId: producto.comercioId })
+      .from(producto)
+      .where(eq(producto.id, creado.id));
+    const [{ usuarioId }] = await db
+      .select({ usuarioId: user.id })
+      .from(user)
+      .where(eq(user.email, tienda.email));
+
+    const senal = () => {
+      let avisar;
+      const llegada = new Promise((resolver) => {
+        avisar = resolver;
+      });
+      return { avisar, esperar: () => llegada };
+    };
+    const umbralEscrito = senal();
+    const movimientoInsertado = senal();
+
+    const cambioDeUmbral = db.transaction(async (tx) => {
+      await tx
+        .update(producto)
+        .set({ umbralMinimo: 30 })
+        .where(eq(producto.id, creado.id));
+      umbralEscrito.avisar();
+      await movimientoInsertado.esperar();
+      return evaluarAlertaDeStock(tx, { comercioId, productoId: creado.id });
+    });
+
+    const venta = db.transaction(async (tx) => {
+      await umbralEscrito.esperar();
+      const { movimiento } = await aplicarMovimiento(tx, {
+        comercioId,
+        productoId: creado.id,
+        ubicacionId: salonId,
+        usuarioId,
+        tipo: "venta",
+        cantidad: -1,
+        evaluarAlerta: false,
+      });
+      movimientoInsertado.avisar();
+      return evaluarAlertaDeStock(tx, {
+        comercioId,
+        productoId: creado.id,
+        movimientoId: movimiento.id,
+      });
+    });
+
+    const resultados = await Promise.allSettled([cambioDeUmbral, venta]);
+
+    expect(resultados.map((r) => r.reason?.cause?.code ?? r.status)).toEqual([
+      "fulfilled",
+      "fulfilled",
+    ]);
+    // 19 unidades contra un umbral de 30: una sola alerta activa.
+    expect(await totalEnStock(creado.id)).toBe(19);
+    expect(await activasDe(creado.id)).toHaveLength(1);
+  });
+
+  test("una salida que abre la alerta y una entrada que la cierra, a la vez y en ubicaciones distintas, la dejan cerrada", async () => {
+    // Lo que el candado tiene que seguir garantizando con NO KEY UPDATE: que
+    // la entrada vea la alerta que abrio la salida. Si corrieran sin
+    // serializarse, la alerta quedaria activa con el stock por encima del
+    // umbral. Un producto por vuelta, porque cada una arranca sin alerta.
+    for (let ronda = 0; ronda < 5; ronda += 1) {
+      const producto = await crearProducto(tienda.cookie, {
+        nombre: `Fideos carrera ${ronda}`,
+        umbralMinimo: 10,
+        stockActual: 11,
+      });
+
+      const respuestas = await Promise.all([
+        mover(tienda.cookie, {
+          productoId: producto.id,
+          tipo: "venta",
+          cantidad: 2,
+          ubicacionId: salonId,
+        }),
+        mover(tienda.cookie, {
+          productoId: producto.id,
+          tipo: "compra",
+          cantidad: 5,
+          ubicacionId: depositoId,
+        }),
+      ]);
+
+      expect(respuestas.map((r) => r.status)).toEqual([201, 201]);
+      // 11 - 2 + 5 = 14, por encima del umbral de 10.
+      expect(await totalEnStock(producto.id)).toBe(14);
+      expect(await activasDe(producto.id)).toHaveLength(0);
+    }
   });
 });
 

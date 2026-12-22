@@ -66,7 +66,7 @@ export function hayQueReponer({ enStock, umbralMinimo }) {
  * Corre con el `tx` y no con `db`, asi que ve la escritura de stock que esa
  * misma transaccion acaba de hacer y todavia no commiteo.
  *
- * EL `FOR UPDATE` SOBRE `producto` ES LO QUE SERIALIZA LAS EVALUACIONES.
+ * EL CANDADO SOBRE `producto` ES LO QUE SERIALIZA LAS EVALUACIONES.
  *
  * El FOR UPDATE de `aplicarMovimiento` bloquea la fila de `stock`, que es por
  * `(producto, ubicacion)`: dos movimientos del mismo producto en ubicaciones
@@ -82,18 +82,47 @@ export function hayQueReponer({ enStock, umbralMinimo }) {
  * Con el candado, la segunda transaccion espera a que la primera commitee y
  * recien ahi lee el total, que ya es el definitivo.
  *
- * Tres detalles de por que la query quedo asi y no como un `leftJoin` con
- * `groupBy`:
+ * EL CANDADO Y LA LECTURA VAN EN DOS CONSULTAS, Y EN ESE ORDEN.
  *
- * - Postgres no acepta `FOR UPDATE` junto con `GROUP BY` ni con agregados, asi
- *   que la suma va como subconsulta escalar, que es otro nivel de query.
- * - Con `producto` sola en el `FROM`, el candado es solo sobre `producto`. Un
- *   join con `stock` bloquearia tambien sus filas, y ahi si habria deadlock:
- *   los movimientos toman `stock` y despues `producto`, mientras que
- *   `actualizarUmbral` toma `producto` primero. Tomando siempre `stock` y
- *   despues `producto`, el orden es global y no hay inversion posible.
- * - La subconsulta se arma con el query builder y no con un `sql` a mano: en
- *   un template, Drizzle emite las columnas SIN calificar, asi que
+ * En READ COMMITTED (el nivel por defecto) cada consulta ve una foto de la
+ * base sacada cuando EMPIEZA. Si el candado y la suma van en la misma
+ * consulta, la que espera el candado suma igual con la foto de antes de
+ * esperar: no ve el stock que la otra transaccion acaba de commitear, y decide
+ * con un total viejo. Paso de verdad (tests/alertas.test.js, "Concurrencia"):
+ * una venta y una compra a la vez en ubicaciones distintas dejaban una alerta
+ * activa con el stock ya por encima del umbral. Tomando el candado primero y
+ * leyendo despues, la lectura es una consulta nueva, con una foto sacada
+ * cuando la otra transaccion ya termino.
+ *
+ * `FOR NO KEY UPDATE` Y NO `FOR UPDATE`, A PROPOSITO.
+ *
+ * Insertar un movimiento verifica su FK hacia `producto`, y para eso Postgres
+ * toma un `FOR KEY SHARE` sobre la fila del producto ("que nadie lo borre ni
+ * le cambie el id mientras tanto") hasta el fin de la transaccion. `FOR UPDATE`
+ * choca con ese candado; `FOR NO KEY UPDATE` no, pero si choca consigo mismo,
+ * que es lo unico que hace falta para serializar las evaluaciones. Con
+ * `FOR UPDATE` habia deadlock (40P01, que sale como 500):
+ *
+ * - Dos ventas del mismo producto desde ubicaciones distintas: cada una
+ *   inserta su movimiento (KEY SHARE) y despues pide el candado del producto,
+ *   que choca con el KEY SHARE de la otra. Cada una espera a la otra.
+ * - Un cambio de umbral (`actualizarUmbral`) a la par de un movimiento: el
+ *   UPDATE de `producto` ya tiene un NO KEY UPDATE, al llegar aca lo quiere
+ *   subir a FOR UPDATE y espera el KEY SHARE del movimiento, que a su vez
+ *   espera el UPDATE.
+ *
+ * Nada en el repo cambia ni borra el id de un producto (la baja de HU-9 es
+ * logica), asi que el candado mas fuerte no protegia de nada.
+ *
+ * Dos detalles de las consultas:
+ *
+ * - El candado es solo sobre `producto`, sin join. Un join con `stock`
+ *   bloquearia tambien sus filas, y ahi si habria deadlock: los movimientos
+ *   toman `stock` y despues `producto`, mientras que `actualizarUmbral` toma
+ *   `producto` primero. Tomando siempre `stock` y despues `producto`, el orden
+ *   es global y no hay inversion posible.
+ * - La suma es una subconsulta armada con el query builder y no con un `sql` a
+ *   mano: en un template, Drizzle emite las columnas SIN calificar, asi que
  *   `${stock.productoId} = ${producto.id}` sale como
  *   `"producto_id" = "id"` y adentro del subselect las dos resuelven contra
  *   `stock`. La correlacion con el producto de afuera se pierde, la suma da
@@ -103,6 +132,27 @@ export function hayQueReponer({ enStock, umbralMinimo }) {
  * generan alertas nuevas.
  */
 async function leerSituacion(tx, comercioId, productoId) {
+  const delComercioYActivo = and(
+    eq(producto.id, productoId),
+    eq(producto.comercioId, comercioId),
+    eq(producto.activo, true),
+  );
+
+  // 1. El candado. Si otra transaccion esta evaluando este producto, espera
+  //    aca a que termine.
+  const [bloqueado] = await tx
+    .select({ id: producto.id })
+    .from(producto)
+    .where(delComercioYActivo)
+    .for("no key update")
+    .limit(1);
+
+  if (!bloqueado) {
+    return null;
+  }
+
+  // 2. La lectura, en una consulta nueva: ve lo que la otra commiteo mientras
+  //    esta esperaba.
   const totalEnStock = tx
     .select({ total: sql`coalesce(sum(${stock.cantidad}), 0)` })
     .from(stock)
@@ -120,14 +170,7 @@ async function leerSituacion(tx, comercioId, productoId) {
       enStock: sql`(${totalEnStock})`.mapWith(Number),
     })
     .from(producto)
-    .where(
-      and(
-        eq(producto.id, productoId),
-        eq(producto.comercioId, comercioId),
-        eq(producto.activo, true),
-      ),
-    )
-    .for("update")
+    .where(delComercioYActivo)
     .limit(1);
 
   return fila ?? null;

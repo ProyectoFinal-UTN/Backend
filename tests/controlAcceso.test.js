@@ -114,6 +114,10 @@ const MATRIZ = [
   ["GET", `/api/proveedores/${ID_FALSO}/historial-compras`, [P, G, E]],
   ["GET", "/api/movimientos", [P, G, E]],
   ["POST", "/api/movimientos", [P, G, E]],
+  // HU-34. La venta o compra de varios productos usa el mismo
+  // `movimiento: create` que el movimiento suelto: son N movimientos de los de
+  // siempre, y quien puede registrar uno puede registrar varios.
+  ["POST", "/api/movimientos/operaciones", [P, G, E]],
   ["POST", "/api/transferencias", [P, G, E]],
   // HU-17. El panel de alertas lo ven los tres roles: es `alerta: read`, el
   // mismo permiso con el que HU-18 decide a quien le manda el push. El

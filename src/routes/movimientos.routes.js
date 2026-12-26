@@ -235,4 +235,179 @@ router.post(
   controller.registrar,
 );
 
+/**
+ * @openapi
+ * /api/movimientos/operaciones:
+ *   post:
+ *     summary: Registra una venta o una compra de varios productos en una sola operación (HU-34)
+ *     description: >
+ *       Cada renglón genera su propio movimiento y actualiza el stock de su
+ *       producto y ubicación, todo en una única transacción: **se registra
+ *       todo o nada**. Si un renglón falla, no queda ninguno registrado y la
+ *       respuesta indica cuál falló en el campo `renglon`.
+ *
+ *
+ *       Las reglas de cada renglón son las de un movimiento suelto
+ *       (`POST /api/movimientos`): la `cantidad` va siempre como magnitud
+ *       positiva y el signo lo pone el tipo (la venta resta, la compra suma),
+ *       no se puede descontar más de lo disponible, y `ubicacionId` puede
+ *       omitirse si el comercio tiene una sola ubicación.
+ *
+ *
+ *       El mismo producto puede venir en más de un renglón: se aplican uno
+ *       tras otro y el stock se valida contra la suma.
+ *
+ *
+ *       Las alertas de reposición (HU-17) se evalúan una vez por producto con
+ *       el stock final, y el aviso push (HU-18) sale igual que con un
+ *       movimiento suelto: solo en ventas y solo si la operación se registró.
+ *
+ *
+ *       Lo pueden usar los tres roles (`movimiento: create`).
+ *     tags: [Movimientos]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [tipo, renglones]
+ *             properties:
+ *               tipo:
+ *                 type: string
+ *                 enum: [venta, compra]
+ *                 description: >
+ *                   Para toda la operación. Ajustes, mermas y transferencias
+ *                   no se aceptan acá.
+ *               proveedorId:
+ *                 type: string
+ *                 format: uuid
+ *                 nullable: true
+ *                 description: >
+ *                   Opcional, una sola vez para toda la operación y **solo en
+ *                   una compra**: en una venta da 400. Tiene que ser un
+ *                   proveedor activo del comercio (HU-19).
+ *               renglones:
+ *                 type: array
+ *                 minItems: 1
+ *                 maxItems: 100
+ *                 items:
+ *                   type: object
+ *                   required: [productoId, cantidad]
+ *                   properties:
+ *                     productoId: { type: string, format: uuid }
+ *                     cantidad:
+ *                       type: integer
+ *                       minimum: 1
+ *                       maximum: 2147483647
+ *                       description: Magnitud positiva, como número JSON.
+ *                     ubicacionId:
+ *                       type: string
+ *                       format: uuid
+ *                       description: Opcional si el comercio tiene una única ubicación.
+ *           example:
+ *             tipo: compra
+ *             proveedorId: 3f0c6a52-1f7e-4d4b-9a0e-6f7d2b1c9e10
+ *             renglones:
+ *               - productoId: 9b2d4e1a-5c3f-4a7b-8e6d-1f2a3b4c5d6e
+ *                 cantidad: 12
+ *                 ubicacionId: 0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d
+ *               - productoId: 7c8d9e0f-1a2b-4c3d-9e4f-5a6b7c8d9e0f
+ *                 cantidad: 6
+ *                 ubicacionId: 0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d
+ *     responses:
+ *       201:
+ *         description: >
+ *           Operación registrada. Un elemento por renglón, **en el mismo orden
+ *           en que llegaron**, con el movimiento creado (cantidad ya con signo)
+ *           y el saldo que quedó en esa ubicación después de ese renglón.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 renglones:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *                     properties:
+ *                       movimiento:
+ *                         type: object
+ *                         properties:
+ *                           id: { type: string, format: uuid }
+ *                           productoId: { type: string, format: uuid }
+ *                           ubicacionId: { type: string, format: uuid }
+ *                           usuarioId: { type: string }
+ *                           tipo: { type: string, example: venta }
+ *                           cantidad: { type: integer, example: -2 }
+ *                           proveedorId: { type: string, format: uuid, nullable: true }
+ *                           fecha: { type: string, format: date-time }
+ *                       stock:
+ *                         type: object
+ *                         properties:
+ *                           id: { type: string, format: uuid }
+ *                           ubicacionId: { type: string, format: uuid }
+ *                           cantidad: { type: integer, example: 18 }
+ *       400:
+ *         description: >
+ *           Datos inválidos. **Sin `renglon`** cuando el problema es de la
+ *           operación: tipo que no es venta ni compra, `renglones` ausente,
+ *           vacío o con más de 100, proveedor en una venta o con formato
+ *           inválido. **Con `renglon`** cuando es de un renglón: no es un
+ *           objeto, `productoId` mal formado, cantidad que no es un entero
+ *           entre 1 y 2147483647, o falta `ubicacionId` en un comercio con
+ *           más de una ubicación.
+ *         content:
+ *           application/json:
+ *             schema: { $ref: "#/components/schemas/ErrorDeOperacion" }
+ *             example: { error: "La cantidad debe ser un número entero entre 1 y 2147483647", renglon: 2 }
+ *       401:
+ *         description: No hay sesión activa
+ *       403:
+ *         description: El rol no puede registrar movimientos
+ *       404:
+ *         description: >
+ *           Algo no existe en este comercio. **Con `renglon`**: el producto
+ *           (inexistente, dado de baja o de otro comercio) o la ubicación.
+ *           **Sin `renglon`**: el proveedor (inexistente, dado de baja o de
+ *           otro comercio).
+ *         content:
+ *           application/json:
+ *             schema: { $ref: "#/components/schemas/ErrorDeOperacion" }
+ *             example: { error: "El producto no existe", renglon: 0 }
+ *       409:
+ *         description: >
+ *           Un renglón no entra contra el stock: no hay unidades suficientes
+ *           (contando los renglones anteriores del mismo producto y ubicación,
+ *           así que el disponible del mensaje puede ser menor al stock real)
+ *           o el saldo superaría el máximo. Siempre con `renglon`. No se
+ *           registra ningún renglón. Los renglones se aplican ordenados por
+ *           producto y ubicación: si hay más de uno sin stock, se informa el
+ *           primero en ese orden, que puede no ser el primero de la lista.
+ *         content:
+ *           application/json:
+ *             schema: { $ref: "#/components/schemas/ErrorDeOperacion" }
+ *             example: { error: "Stock insuficiente: hay 3 unidades disponibles y se intentan descontar 5", renglon: 1 }
+ * components:
+ *   schemas:
+ *     ErrorDeOperacion:
+ *       type: object
+ *       required: [error]
+ *       properties:
+ *         error:
+ *           type: string
+ *           description: Mensaje para mostrar al usuario.
+ *         renglon:
+ *           type: integer
+ *           minimum: 0
+ *           description: >
+ *             Posición del renglón que falló en la lista enviada, empezando
+ *             en 0. Solo viene cuando el error es de un renglón.
+ */
+router.post(
+  "/operaciones",
+  requirePermission({ movimiento: ["create"] }),
+  controller.registrarOperacion,
+);
+
 export default router;

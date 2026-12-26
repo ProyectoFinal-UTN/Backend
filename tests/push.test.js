@@ -393,6 +393,94 @@ describe("Disparo del aviso al registrar un movimiento", () => {
     expect((await vender(tienda.cookie, producto.id, 99)).status).toBe(409);
     expect(enviarPush).not.toHaveBeenCalled();
   });
+
+  describe("con una operación de varios productos (HU-34)", () => {
+    /** Registra la operacion y espera a que terminen los avisos. */
+    async function operar(cookie, body) {
+      const respuesta = await request(app)
+        .post("/api/movimientos/operaciones")
+        .set("Cookie", cookie)
+        .send(body);
+      await esperarAvisosPendientes();
+      return respuesta;
+    }
+
+    const productosAvisados = () =>
+      [...new Set(enviarPush.mock.calls.map(([, contenido]) => contenido.productoId))].sort();
+
+    test("una venta avisa una vez por cada producto que entra en falta, a cada suscripción", async () => {
+      const a = await crearProducto(tienda.cookie, { umbralMinimo: 10, stockActual: 14 });
+      const b = await crearProducto(tienda.cookie, { umbralMinimo: 10, stockActual: 14 });
+      const sinCruce = await crearProducto(tienda.cookie, { umbralMinimo: 2, stockActual: 20 });
+
+      const respuesta = await operar(tienda.cookie, {
+        tipo: "venta",
+        renglones: [
+          { productoId: a.id, cantidad: 11 },
+          { productoId: b.id, cantidad: 5 },
+          { productoId: sinCruce.id, cantidad: 1 },
+        ],
+      });
+
+      expect(respuesta.status).toBe(201);
+      // Dos productos en falta por dos dispositivos del comercio.
+      expect(enviarPush).toHaveBeenCalledTimes(4);
+      expect(productosAvisados()).toEqual([a.id, b.id].sort());
+      expect(endpointsNotificados()).not.toContain(dispositivoDeOtraTienda);
+    });
+
+    test("un producto repetido en varios renglones avisa una sola vez, con el stock final", async () => {
+      const a = await crearProducto(tienda.cookie, { umbralMinimo: 10, stockActual: 14 });
+
+      const respuesta = await operar(tienda.cookie, {
+        tipo: "venta",
+        renglones: [
+          { productoId: a.id, cantidad: 3 },
+          { productoId: a.id, cantidad: 3 },
+        ],
+      });
+
+      expect(respuesta.status).toBe(201);
+      expect(enviarPush).toHaveBeenCalledTimes(2);
+      for (const [, contenido] of enviarPush.mock.calls) {
+        expect(contenido.stockActual).toBe(8);
+      }
+    });
+
+    test("una compra no avisa, aunque abra alertas", async () => {
+      // Arrancan en 0, sin alerta previa: la compra es la que las abre (ver
+      // el test equivalente del movimiento suelto, arriba).
+      const a = await crearProducto(tienda.cookie, { umbralMinimo: 10, stockActual: 0 });
+      const b = await crearProducto(tienda.cookie, { umbralMinimo: 10, stockActual: 0 });
+
+      const respuesta = await operar(tienda.cookie, {
+        tipo: "compra",
+        renglones: [
+          { productoId: a.id, cantidad: 1 },
+          { productoId: b.id, cantidad: 1 },
+        ],
+      });
+
+      expect(respuesta.status).toBe(201);
+      expect(enviarPush).not.toHaveBeenCalled();
+    });
+
+    test("una operación rechazada no avisa, aunque un renglón anterior hubiera cruzado el umbral", async () => {
+      const a = await crearProducto(tienda.cookie, { umbralMinimo: 10, stockActual: 14 });
+      const b = await crearProducto(tienda.cookie, { umbralMinimo: 0, stockActual: 1 });
+
+      const respuesta = await operar(tienda.cookie, {
+        tipo: "venta",
+        renglones: [
+          { productoId: a.id, cantidad: 11 },
+          { productoId: b.id, cantidad: 5 },
+        ],
+      });
+
+      expect(respuesta.status).toBe(409);
+      expect(enviarPush).not.toHaveBeenCalled();
+    });
+  });
 });
 
 describe("Fallas de envío", () => {
